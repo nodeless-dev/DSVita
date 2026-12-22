@@ -178,8 +178,7 @@ fn run_cpu(emu: &mut Emu, savestate: Option<Vec<u8>>) {
     }
 
     {
-        let arm9_code = emu.cartridge.io.read_arm9_code();
-        let arm7_code = emu.cartridge.io.read_arm7_code();
+        let [arm9_code, arm7_code] = mem::take(&mut emu.cartridge.io.boot_code);
 
         info_println!("write ARM9 code at {:x}", arm9_ram_addr);
         for (i, value) in arm9_code.iter().enumerate() {

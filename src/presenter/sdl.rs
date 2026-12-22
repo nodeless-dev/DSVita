@@ -246,7 +246,7 @@ impl Presenter {
                 std::process::exit(1);
             }
 
-            match show_main_menu(file_path, screen_layouts, ra_context, default_keybinding, cjk_download, self) {
+            match show_main_menu(file_path, screen_layouts, ra_context, default_keybinding, cjk_download, self, None) {
                 None => None,
                 Some((cartridge_io, global_settings, mut settings, settings_file_path)) => {
                     screen_layouts.populate_custom_layouts(&global_settings.custom_layouts);
@@ -268,7 +268,8 @@ impl Presenter {
 
             let file_name = file_path.file_name().unwrap().to_str().unwrap();
             let save_path = file_path.parent().unwrap().join(format!("{file_name}.sav"));
-            let preview = CartridgePreview::new(file_path.clone()).unwrap();
+            let cartridge = CartridgePreview::new(file_path.clone()).and_then(|preview| CartridgeIo::from_preview(preview, save_path))
+                .map_err(|err| eprintln!("Cannot open ROM or save for {}: {err}", file_path.display())).ok()?;
 
             ra_context.set_cache_dir(file_path.parent().unwrap().join("ra"));
             cjk_download.set_file_path(&cjk_font::font_path(&file_path.parent().unwrap()));
@@ -278,7 +279,7 @@ impl Presenter {
             settings.populate_screen_layouts(screen_layouts);
             settings.populate_controls(&global_settings.default_control, &global_settings.custom_controls);
             // Direct CLI launch has no per-game ini, so it isn't savable at runtime.
-            Some((CartridgeIo::from_preview(preview, save_path).unwrap(), global_settings, settings, PathBuf::new()))
+            Some((cartridge, global_settings, settings, PathBuf::new()))
         }
     }
 

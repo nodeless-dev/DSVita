@@ -532,6 +532,7 @@ impl Presenter {
 
             let cartridge_path = PathBuf::from(ROM_PATH);
 
+            let mut launch_error = None;
             let mut params = [0u8; 1024];
             if sceAppMgrGetAppParam(params.as_mut_ptr() as _) == 0 {
                 if let Ok(params) = CStr::from_bytes_until_nul(&params) {
@@ -540,28 +541,32 @@ impl Presenter {
                             if let Some(pos) = params.find("&param=") {
                                 let path = PathBuf::from(&params[pos + 7..]);
                                 info_println!("Launching from app param {}", path.to_str().unwrap());
-                                let name = path.file_name().unwrap().to_str().unwrap();
-                                let save_file = cartridge_path.join("saves").join(format!("{name}.sav"));
-                                let settings_file = cartridge_path.join("settings").join(format!("{name}.ini"));
-                                let preview = CartridgePreview::new(path).unwrap();
-
-                                let global_settings = GlobalSettings::new(cartridge_path.join("global_settings"), default_key_binding).unwrap();
-                                let mut settings = SettingsConfig::new(settings_file.clone()).settings;
-                                screen_layouts.populate_custom_layouts(&global_settings.custom_layouts);
-                                settings.populate_screen_layouts(screen_layouts);
-                                settings.populate_controls(&global_settings.default_control, &global_settings.custom_controls);
-
-                                ra_context.set_cache_dir(cartridge_path.join("ra"));
-                                cjk_download.set_file_path(&cjk_font::font_path(&cartridge_path));
-
-                                return Some((CartridgeIo::from_preview(preview, save_file).unwrap(), global_settings, settings, settings_file));
+                                let saves = cartridge_path.join("saves");
+                                let result = std::fs::create_dir_all(&saves).and_then(|_| CartridgePreview::new(path)).and_then(|preview| {
+                                    let save = saves.join(format!("{}.sav", preview.file_name));
+                                    CartridgeIo::from_preview(preview, save)
+                                });
+                                match result {
+                                    Ok(io) => {
+                                        let settings_file = cartridge_path.join("settings").join(format!("{}.ini", io.file_name));
+                                        let global_settings = GlobalSettings::new(cartridge_path.join("global_settings"), default_key_binding).unwrap();
+                                        let mut settings = SettingsConfig::new(settings_file.clone()).settings;
+                                        screen_layouts.populate_custom_layouts(&global_settings.custom_layouts);
+                                        settings.populate_screen_layouts(screen_layouts);
+                                        settings.populate_controls(&global_settings.default_control, &global_settings.custom_controls);
+                                        ra_context.set_cache_dir(cartridge_path.join("ra"));
+                                        cjk_download.set_file_path(&cjk_font::font_path(&cartridge_path));
+                                        return Some((io, global_settings, settings, settings_file));
+                                    }
+                                    Err(err) => launch_error = Some(format!("Cannot open ROM or save: {err}")),
+                                }
                             }
                         }
                     }
                 }
             }
 
-            match show_main_menu(PathBuf::from(ROM_PATH), screen_layouts, ra_context, default_key_binding, cjk_download, self) {
+            match show_main_menu(PathBuf::from(ROM_PATH), screen_layouts, ra_context, default_key_binding, cjk_download, self, launch_error) {
                 None => None,
                 Some((cartridge_io, global_settings, mut settings, settings_file_path)) => {
                     screen_layouts.populate_custom_layouts(&global_settings.custom_layouts);

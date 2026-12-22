@@ -339,7 +339,10 @@ impl Emu {
         self.cartridge.cmd_mode = CmdMode::None;
         if cmd == 0 {
             self.cartridge.cmd_mode = CmdMode::Header;
-            self.cartridge.io.read_slice(0, &mut self.cartridge.read_buf[..inner.block_size as usize]).unwrap();
+            let buf = &mut self.cartridge.read_buf[..inner.block_size as usize];
+            if self.cartridge.io.read_slice(0, buf).is_err() {
+                buf.fill(0xff);
+            }
         } else if cmd == 0x9000000000000000 || (cmd >> 60) == 0x1 || cmd == 0xB800000000000000 {
             self.cartridge.cmd_mode = CmdMode::Chip;
         } else if (cmd >> 56) == 0x3C {
@@ -355,7 +358,10 @@ impl Emu {
             if read_addr < 0x8000 {
                 read_addr = 0x8000 + (read_addr & 0x1FF);
             }
-            self.cartridge.io.read_slice(read_addr, &mut self.cartridge.read_buf[..inner.block_size as usize]).unwrap();
+            let buf = &mut self.cartridge.read_buf[..inner.block_size as usize];
+            if self.cartridge.io.read_slice(read_addr, buf).is_err() {
+                buf.fill(0xff);
+            }
         } else if cmd != 0x9F00000000000000 {
             debug_println!("Unknown rom transfer command {:x}", cmd);
         }

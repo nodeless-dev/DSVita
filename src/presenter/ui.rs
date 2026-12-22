@@ -191,7 +191,7 @@ unsafe fn centered_text(text: &std::ffi::CStr) {
     if avail > w {
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail - w) * 0.5);
     }
-    ImGui::Text(text.as_ptr() as _);
+    ImGui::TextUnformatted(text.as_ptr() as _, ptr::null());
 }
 
 /// Large centered heading followed by a separator. Top of a dialog/overlay.
@@ -474,7 +474,7 @@ unsafe fn render_setting(setting: &mut crate::settings::Setting, id: usize, dirt
     const COMBO_WIDTH: f32 = 200f32;
 
     let title = CString::new(setting.title).unwrap();
-    ImGui::Text(title.as_ptr() as _);
+    ImGui::TextUnformatted(title.as_ptr() as _, ptr::null());
 
     let style = &*ImGui::GetStyle();
     let control_w = match setting.value {
@@ -922,6 +922,7 @@ pub fn show_main_menu(
     default_keybinding: KeyBinding,
     cjk_download: &mut cjk_font::Download,
     ui_backend: &mut impl UiBackend,
+    mut notice: Option<String>,
 ) -> Option<(CartridgeIo, GlobalSettings, Settings, PathBuf)> {
     unsafe {
         let saves_path = cartridge_path.join("saves");
@@ -941,7 +942,7 @@ pub fn show_main_menu(
         ra_context.set_cache_dir(cartridge_path.join("ra"));
         cjk_download.set_file_path(&cjk_font::font_path(&cartridge_path));
 
-        let cartridges = load_cartridges(&cartridge_path);
+        let cartridges = load_cartridges(&cartridge_path, &mut notice);
         let mut settings_configs: Vec<SettingsConfig> = cartridges.iter().map(|c| SettingsConfig::new(settings_path.join(format!("{}.ini", c.file_name)))).collect();
 
         let mut show_global_settings = false;
@@ -1000,7 +1001,8 @@ pub fn show_main_menu(
             }
         }
 
-        while !launched {
+        let mut selected = None;
+        while selected.is_none() {
             if !ui_backend.new_frame() {
                 return None;
             }
@@ -1009,7 +1011,7 @@ pub fn show_main_menu(
                 load_icon_texture(icon_tex, &cartridges[i]);
             }
 
-            render_menu_bar(&cartridges, &cartridge_path);
+            render_menu_bar(&cartridges, &cartridge_path, notice.as_deref());
 
             match global_settings.menu_layout {
                 MenuLayout::List => {
@@ -1035,6 +1037,20 @@ pub fn show_main_menu(
                 &mut detail_overlay_focused,
                 &mut launched,
             );
+
+            if launched {
+                let sel = detail_game.unwrap();
+                let preview = &cartridges[sel];
+                let save_file = saves_path.join(format!("{}.sav", preview.file_name));
+                match CartridgeIo::from_preview(preview.clone(), save_file) {
+                    Ok(io) => selected = Some((sel, io)),
+                    Err(err) => {
+                        notice = Some(format!("Could not open ROM or save: {err}"));
+                        detail_game = None;
+                        launched = false;
+                    }
+                }
+            }
 
             render_global_settings_overlay(
                 &mut show_global_settings,
@@ -1098,14 +1114,13 @@ pub fn show_main_menu(
             gl::DeleteTextures(tile_textures.len() as _, tile_textures.as_ptr());
         }
 
-        let sel = detail_game.unwrap();
-        let preview = cartridges.into_iter().nth(sel).unwrap();
-        let save_file = saves_path.join(format!("{}.sav", preview.file_name));
+        let (sel, cartridge) = selected?;
         let config = settings_configs.swap_remove(sel);
-        Some((CartridgeIo::from_preview(preview, save_file).unwrap(), global_settings, config.settings, config.settings_file_path))
+        Some((cartridge, global_settings, config.settings, config.settings_file_path))
     }
 }
-unsafe fn load_cartridges(path: &std::path::Path) -> Vec<CartridgePreview> {
+
+unsafe fn load_cartridges(path: &std::path::Path, notice: &mut Option<String>) -> Vec<CartridgePreview> {
     let mut cartridges: Vec<CartridgePreview> = match fs::read_dir(path) {
         Ok(rom_dir) => rom_dir
             .into_iter()
@@ -1115,7 +1130,13 @@ unsafe fn load_cartridges(path: &std::path::Path) -> Vec<CartridgePreview> {
                 let path = entry.path();
                 let name = path.file_name()?.to_str()?;
                 if name.to_lowercase().ends_with(".nds") {
-                    CartridgePreview::new(path).ok()
+                    match CartridgePreview::new(path.clone()) {
+                        Ok(preview) => Some(preview),
+                        Err(err) => {
+                            *notice = Some(format!("Skipped {name}: {err}"));
+                            None
+                        }
+                    }
                 } else {
                     None
                 }
@@ -1138,17 +1159,19 @@ unsafe fn load_icon_texture(tex: u32, cartridge: &CartridgePreview) {
     }
 }
 
-unsafe fn render_menu_bar(cartridges: &[CartridgePreview], cartridge_path: &std::path::Path) {
+unsafe fn render_menu_bar(cartridges: &[CartridgePreview], cartridge_path: &std::path::Path, notice: Option<&str>) {
     if !ImGui::BeginMainMenuBar() {
         return;
     }
-    let text = if cartridges.is_empty() {
+    let text = if let Some(message) = notice {
+        message.to_string()
+    } else if cartridges.is_empty() {
         format!("No roms found in {}", cartridge_path.to_str().unwrap())
     } else {
         format!("Found {} roms in {}", cartridges.len(), cartridge_path.to_str().unwrap())
     };
     let text = CString::from_str(&text).unwrap();
-    ImGui::Text(text.as_ptr() as _);
+    ImGui::TextUnformatted(text.as_ptr() as _, ptr::null());
     ImGui::EndMainMenuBar();
 }
 
@@ -1373,7 +1396,7 @@ unsafe fn render_tile_grid(
         // Only the first line of the title; DS titles are often multi-line.
         let full_title = cartridge.read_title().unwrap_or_else(|_| cartridge.file_name.clone());
         let title = CString::new(full_title.lines().next().unwrap_or("")).unwrap();
-        ImGui::Text(title.as_ptr() as _);
+        ImGui::TextUnformatted(title.as_ptr() as _, ptr::null());
 
         // Game code at the right edge of the title line.
         ImGui::SetWindowFontScale(0.9);
@@ -1640,7 +1663,7 @@ unsafe fn render_game_detail_overlay(
     ImGui::BeginGroup();
     ImGui::SetWindowFontScale(1.3);
     let title = CString::new(cartridge.read_title().unwrap_or("Couldn't read game title".to_string())).unwrap();
-    ImGui::Text(title.as_ptr() as _);
+    ImGui::TextUnformatted(title.as_ptr() as _, ptr::null());
 
     ImGui::SetWindowFontScale(0.9);
     let game_code = CString::new(format!("{:#010X}", cartridge.get_game_code())).unwrap();
@@ -1721,7 +1744,7 @@ unsafe fn render_game_preview(cartridge: &CartridgePreview, icon_tex: u32) {
     match cartridge.read_title() {
         Ok(title) => {
             let title = CString::new(title).unwrap();
-            ImGui::Text(title.as_ptr() as _);
+            ImGui::TextUnformatted(title.as_ptr() as _, ptr::null());
         }
         Err(_) => ImGui::Text(c"Couldn't read game title".as_ptr() as _),
     }
