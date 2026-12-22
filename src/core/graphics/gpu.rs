@@ -240,7 +240,7 @@ impl Emu {
             }
         }
 
-        self.cm.schedule((355 - 256) * 6, EventType::GpuScanline355);
+        self.cm.schedule_from_due((355 - 256) * 6, EventType::GpuScanline355);
     }
 
     pub fn gpu_on_scanline355_event(&mut self) {
@@ -270,7 +270,7 @@ impl Emu {
                     let regs_a = unsafe { std::slice::from_raw_parts(&self.gpu.gpu_2d_regs_a as *const _ as *const u8, std::mem::size_of_val(&self.gpu.gpu_2d_regs_a)) };
                     let regs_b = unsafe { std::slice::from_raw_parts(&self.gpu.gpu_2d_regs_b as *const _ as *const u8, std::mem::size_of_val(&self.gpu.gpu_2d_regs_b)) };
                     eprintln!(
-                        "VBLANKHASH#{n} main={:08x} vram={:08x} palettes={:08x} oam={:08x} regs2d={:08x}/{:08x} pow={:04x} sampal={:08x} samvram={:08x}",
+                        "VBLANKHASH#{n} main={:08x} vram={:08x} palettes={:08x} oam={:08x} regs2d={:08x}/{:08x} pow={:04x} sampal={:08x} samvram={:08x} due={}",
                         xxh32(main, 0),
                         xxh32(self.mem.vram.banks.mem.as_slice(), 0),
                         xxh32(palettes, 0),
@@ -282,6 +282,7 @@ impl Emu {
                         // equal + these unequal = the 2d sampling path diverges (§7 class).
                         xxh32(self.gpu.renderer.common.mem_buf.pal.as_slice(), 0),
                         xxh32(self.gpu.renderer.common.mem_buf.vram_banks.mem.as_slice(), 0),
+                        self.cm.current_event_due(),
                     );
                 }
             }
@@ -367,7 +368,7 @@ impl Emu {
             self.arm7_hle_on_scanline(self.gpu.v_count);
         }
 
-        self.cm.schedule(256 * 6, EventType::GpuScanline256);
+        self.cm.schedule_from_due(256 * 6, EventType::GpuScanline256);
 
         // Vblank entry (same point the pause menu parks the cpu thread), with all gpu
         // events rescheduled so both save and in-session load see/restore a consistent

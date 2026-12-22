@@ -189,6 +189,16 @@ impl CycleManager {
         self.current_event_due
     }
 
+    // A catch-up event may still be late when we rebase the guest clock.
+    fn rebase_events(&mut self) {
+        for (i, event) in self.events.iter_mut().enumerate() {
+            if self.active_events & (1 << (31 - i)) != 0 {
+                *event = event.saturating_sub(self.cycle_count);
+            }
+        }
+        self.next_event_cycle = self.next_event_cycle.saturating_sub(self.cycle_count);
+    }
+
     pub fn jump_to_next_event(&mut self) {
         // A catch-up reschedule (schedule_from_due after a late slice) can leave
         // next_event_cycle in the past — never move the clock backwards.
@@ -296,12 +306,7 @@ impl Emu {
 
     #[inline(never)]
     fn cm_on_overflow_event(&mut self) {
-        for i in 0..self.cm.events.len() {
-            if self.cm.active_events & (1 << (31 - i)) != 0 {
-                self.cm.events[i] -= self.cm.cycle_count;
-            }
-        }
-        self.cm.next_event_cycle -= self.cm.cycle_count;
+        self.cm.rebase_events();
         for timer in &mut self.timers {
             for channel in &mut timer.channels {
                 if channel.scheduled_cycle < self.cm.cycle_count {
@@ -322,5 +327,31 @@ impl Emu {
             self.spi.mic_sample_cycle -= self.cm.cycle_count;
         }
         self.cm.cycle_count = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_dispatch_does_not_stretch_the_frame_or_wrap_a_deadline() {
+        let mut cm = CycleManager::new();
+        for _ in 0..263 {
+            for (event, cycles) in [(EventType::GpuScanline256, 256 * 6), (EventType::GpuScanline355, 99 * 6)] {
+                cm.cycle_count = cm.current_event_due + 97;
+                cm.schedule_from_due(cycles, event);
+                cm.current_event_due = cm.events[event as usize];
+            }
+        }
+        assert_eq!(cm.current_event_due, 560190);
+        cm.cycle_count = 0x80000000;
+        cm.current_event_due = cm.cycle_count - 1200;
+        cm.schedule_from_due(1024, EventType::SpuSample);
+        cm.schedule(1000, EventType::Timer0Arm7);
+        cm.rebase_events();
+        assert_eq!(cm.events[EventType::SpuSample as usize], 0);
+        assert_eq!(cm.events[EventType::Timer0Arm7 as usize], 1000);
+        assert_eq!(cm.next_event_cycle, 0);
     }
 }
