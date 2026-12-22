@@ -110,19 +110,21 @@ impl<T, const SIZE: usize> FastFixedFifo<T, SIZE> {
 // [front_ptr, front_ptr + len) contiguous for any start; load renormalizes to start = 0
 impl<T: Copy, const SIZE: usize> crate::savestate::Savestate for FastFixedFifo<T, SIZE> {
     fn savestate(&mut self, state: &mut crate::savestate::SavestateContext) {
-        let mut len = self.len;
-        len.savestate(state);
+        let len = state.field(&mut (self.len as u64));
         if state.is_save() {
             state.pod_slice(unsafe { std::slice::from_raw_parts_mut(self.front_ptr_mut(), self.len) });
         } else {
-            self.clear();
-            if len > SIZE {
+            if len > SIZE as u64 {
                 state.set_error();
                 return;
             }
+            let len = len as usize;
             state.pod_slice(unsafe { std::slice::from_raw_parts_mut(self.vmem.as_mut_ptr() as *mut T, len) });
-            self.len = len;
-            self.end = len % SIZE;
+            if state.applying() {
+                self.clear();
+                self.len = len;
+                self.end = len % SIZE;
+            }
         }
     }
 }

@@ -52,16 +52,32 @@ struct TcmReg {
 const CONTROL_RW_BITS_MASK: u32 = 0x000FF085;
 const TCM_MIN_SIZE: u32 = 4 * 1024;
 
+fn state_tcm_addr(value: &mut u32, state: &mut crate::savestate::SavestateContext) {
+    if state.field(value) & 0xF0000FFF != 0 {
+        state.set_error();
+    }
+}
+
+fn state_tcm_size(value: &mut u32, state: &mut crate::savestate::SavestateContext) {
+    let size = state.field(value);
+    if size != 0 && (!size.is_power_of_two() || !(TCM_MIN_SIZE..=0x02000000).contains(&size)) {
+        state.set_error();
+    }
+}
+
 #[derive(Savestate)]
 pub struct Cp15 {
     control: u32,
     pub exception_addr: u32,
     dtcm: u32,
     pub dtcm_state: TcmState,
+    #[savestate(with = "state_tcm_addr")]
     pub dtcm_addr: u32,
+    #[savestate(with = "state_tcm_size")]
     pub dtcm_size: u32,
     itcm: u32,
     pub itcm_state: TcmState,
+    #[savestate(with = "state_tcm_size")]
     pub itcm_size: u32,
     proc_id: u32,
 }

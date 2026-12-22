@@ -98,7 +98,7 @@ fn derive_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<TokenSt
         match &variant.fields {
             Fields::Unit => {
                 save_arms.push(quote! { Self::#variant_ident => state.put_u8(#tag), });
-                load_arms.push(quote! { #tag => *self = Self::#variant_ident, });
+                load_arms.push(quote! { #tag => if state.applying() { *self = Self::#variant_ident; }, });
             }
             Fields::Unnamed(fields) => {
                 let bindings = (0..fields.unnamed.len()).map(|i| format_ident!("f{i}")).collect::<Vec<_>>();
@@ -116,7 +116,7 @@ fn derive_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<TokenSt
                 // then fills the serialized ones in declaration order.
                 let load_inits = bindings.iter().zip(&types).map(|(binding, ty)| quote! { let mut #binding: #ty = ::core::default::Default::default(); });
                 let load_calls = bindings.iter().zip(&modes).filter_map(|(binding, mode)| field_call(mode, quote! { &mut #binding }));
-                load_arms.push(quote! { #tag => { #(#load_inits)* #(#load_calls)* *self = Self::#variant_ident(#(#bindings),*); } });
+                load_arms.push(quote! { #tag => { #(#load_inits)* #(#load_calls)* if state.applying() { *self = Self::#variant_ident(#(#bindings),*); } } });
             }
             Fields::Named(fields) => {
                 let idents = fields.named.iter().map(|field| field.ident.as_ref().unwrap()).collect::<Vec<_>>();
@@ -136,7 +136,7 @@ fn derive_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<TokenSt
                     .zip(&types)
                     .map(|(binding, ty)| quote! { let mut #binding: #ty = ::core::default::Default::default(); });
                 let load_calls = load_bindings.iter().zip(&modes).filter_map(|(binding, mode)| field_call(mode, quote! { &mut #binding }));
-                load_arms.push(quote! { #tag => { #(#load_inits)* #(#load_calls)* *self = Self::#variant_ident { #(#idents: #load_bindings),* }; } });
+                load_arms.push(quote! { #tag => { #(#load_inits)* #(#load_calls)* if state.applying() { *self = Self::#variant_ident { #(#idents: #load_bindings),* }; } } });
             }
         }
     }

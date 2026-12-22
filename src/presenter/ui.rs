@@ -1770,6 +1770,7 @@ fn rgb_to_rgba(rgb: &[u8], pixels: usize) -> Vec<u8> {
 
 fn decode_screenshot_jpeg(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_max_decoding_buffer_size(4 << 20);
     let data = decoder.decode().ok()?;
     let info = decoder.info()?;
     if info.pixel_format != jpeg_decoder::PixelFormat::RGB24 {
@@ -1782,7 +1783,9 @@ fn decode_screenshot_jpeg(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 fn decode_screenshot_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     let mut reader = decoder.read_info().ok()?;
-    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let size = reader.output_buffer_size()?;
+    if size > 4 << 20 { return None; }
+    let mut buf = vec![0u8; size];
     let info = reader.next_frame(&mut buf).ok()?;
     if info.bit_depth != png::BitDepth::Eight {
         return None;
@@ -1841,7 +1844,20 @@ unsafe fn load_savestate_entries(rom_path: &Path, current_arm7: u8) -> Vec<Saves
     found.sort_by(|a, b| b.0.cmp(&a.0));
 
     for (num, path) in found {
-        let Some(meta) = crate::savestate::peek_meta(&path) else { continue };
+        let meta = match crate::savestate::peek_meta(&path) {
+            Ok(meta) => meta,
+            Err(message) => {
+                entries.push(SavestateUiEntry {
+                    path,
+                    label: CString::new(format!("Savestate {num}")).unwrap(),
+                    detail: CString::new(message).unwrap(),
+                    sel_id: CString::new(format!("##savestate{num}")).unwrap(),
+                    arm7_matches: false,
+                    texture: 0,
+                });
+                continue;
+            }
+        };
         let arm7_matches = meta.arm7_emu == current_arm7;
         let metadata = fs::metadata(&path).ok();
         let modified = metadata
@@ -1851,7 +1867,7 @@ unsafe fn load_savestate_entries(rom_path: &Path, current_arm7: u8) -> Vec<Saves
             .unwrap_or_default();
         let size = metadata.map(|m| format!(" - {:.1} MB", m.len() as f64 / (1024.0 * 1024.0))).unwrap_or_default();
         let detail = if arm7_matches {
-            format!("{modified}{size}")
+            if meta.version == 3 { format!("{modified}{size} - v3 (no ROM or integrity check)") } else { format!("{modified}{size}") }
         } else {
             let state_mode: &'static str = crate::settings::Arm7Emu::from(meta.arm7_emu).into();
             let session_mode: &'static str = crate::settings::Arm7Emu::from(current_arm7).into();
@@ -2151,7 +2167,7 @@ pub fn show_pause_menu(ui_backend: &mut impl UiBackend, gpu_renderer: &GpuRender
                                 crate::savestate::request_save_with_screenshot(screenshot);
                                 return_value = Some(UiPauseMenuReturn::Resume);
                             }
-                            Some(SavestateUiAction::Load(path)) => match fs::read(&path) {
+                            Some(SavestateUiAction::Load(path)) => match crate::savestate::read_file(&path) {
                                 Ok(data) => {
                                     crate::savestate::op_begin();
                                     crate::savestate::request_load(data);
@@ -2159,6 +2175,9 @@ pub fn show_pause_menu(ui_backend: &mut impl UiBackend, gpu_renderer: &GpuRender
                                 }
                                 Err(err) => {
                                     eprintln!("Failed to read savestate {path:?}: {err}");
+                                    crate::savestate::op_begin();
+                                    crate::savestate::fail_with("Cannot read savestate or file too large");
+                                    return_value = Some(UiPauseMenuReturn::Resume);
                                 }
                             },
                             Some(SavestateUiAction::Delete(path)) => {

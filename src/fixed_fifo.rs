@@ -112,9 +112,13 @@ where
     [(); SIZE as usize]:,
 {
     fn savestate(&mut self, state: &mut crate::savestate::SavestateContext) {
-        self.start.savestate(state);
-        self.len.savestate(state);
-        self.end.savestate(state);
+        let start = state.field(&mut self.start);
+        let len = state.field(&mut self.len);
+        let end = state.field(&mut self.end);
+        if start >= SIZE || end >= SIZE || len > SIZE {
+            state.set_error();
+            return;
+        }
         self.fifo.savestate(state);
     }
 }

@@ -562,13 +562,27 @@ impl Default for Shininess {
     }
 }
 
+fn state_vertices_count(value: &mut u16, state: &mut crate::savestate::SavestateContext) {
+    if state.field(value) as usize > VERTEX_LIMIT {
+        state.set_error();
+    }
+}
+
+fn state_polygons_count(value: &mut u16, state: &mut crate::savestate::SavestateContext) {
+    if state.field(value) as usize > POLYGON_LIMIT {
+        state.set_error();
+    }
+}
+
 #[derive(Savestate)]
 pub struct Gpu3DBuffer {
     #[savestate(bytes)]
     pub vertices: [Vertex; VERTEX_LIMIT],
+    #[savestate(with = "state_vertices_count")]
     pub vertices_count: u16,
     #[savestate(bytes)]
     pub polygons: [Polygon; POLYGON_LIMIT],
+    #[savestate(with = "state_polygons_count")]
     polygons_count: u16,
     pub clip_matrices: MatrixVec,
     pub tex_matrices: MatrixVec,

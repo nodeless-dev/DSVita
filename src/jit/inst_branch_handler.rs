@@ -15,7 +15,7 @@ fn dispatch_events<const ARM7_HLE: bool>(asm: &mut JitAsm) {
     if asm.emu.cm_check_events() {
         // A tight compiled loop can service every vblank here without ever
         // returning to execute_jit. Let shutdown join the CPU and flush saves.
-        if unlikely(asm.emu.gpu.renderer.is_quit()) {
+        if unlikely(asm.emu.state_loaded || asm.emu.gpu.renderer.is_quit()) {
             if IS_DEBUG {
                 asm.runtime_data.set_branch_out_pc(ARM9.thread_regs().pc);
             }

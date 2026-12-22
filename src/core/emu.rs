@@ -78,6 +78,7 @@ pub struct Emu {
     pub os_irq_handler_thread_switch_addr: u32,
     pub fs_clear_overlay_image_addr: u32,
     pub breakout_imm: bool,
+    pub(crate) state_loaded: bool,
     initialized: bool,
 }
 
@@ -107,6 +108,7 @@ impl Emu {
             os_irq_handler_thread_switch_addr: 0,
             fs_clear_overlay_image_addr: 0,
             breakout_imm: false,
+            state_loaded: false,
             initialized: true,
         }
     }
@@ -171,29 +173,32 @@ impl Emu {
         let mut state = SavestateContext::new_save();
         self.savestate(&mut state);
         let raw = state.into_data()?;
-        Some(crate::savestate::encode_savestate_file(self.settings.arm7_emu() as u8, screenshot, &raw, |done, total| {
-            crate::savestate::op_report(crate::savestate::OpPhase::Compress, (5 + done * 90 / total.max(1)) as u8);
-        }))
+        crate::savestate::encode_savestate_file(self.settings.arm7_emu() as u8, self.cartridge.io.rom_id, screenshot, &raw, |done, total| {
+            crate::savestate::op_report(crate::savestate::OpPhase::Compress, (5 + (done as u64 * 90 / total.max(1) as u64)) as u8);
+        })
     }
 
     // Reports load progress/result for the pause-menu dialog; reports are dropped
     // when no dialog armed the op (boot -s loads)
     pub fn load_state(&mut self, data: Vec<u8>) -> bool {
         crate::savestate::op_report(crate::savestate::OpPhase::Decompress, 10);
-        let Some(raw) = crate::savestate::decode_savestate_file(&data, self.settings.arm7_emu() as u8) else {
-            crate::savestate::op_fail();
-            return false;
+        let bytes = data.len();
+        let raw = match crate::savestate::decode_savestate_file(&data, self.settings.arm7_emu() as u8, self.cartridge.io.rom_id) {
+            Ok(raw) => raw,
+            Err(message) => {
+                crate::savestate::fail_with(message);
+                return false;
+            }
         };
+        drop(data);
         crate::savestate::op_report(crate::savestate::OpPhase::Apply, 60);
-        let mut state = SavestateContext::new_load(raw);
-        self.savestate(&mut state);
-        if !state.is_load_successful() {
-            crate::savestate::op_fail();
+        if !SavestateContext::load_checked(raw, |state| self.savestate(state)) {
+            crate::savestate::fail_with("Invalid savestate data");
             return false;
         }
         crate::savestate::op_report(crate::savestate::OpPhase::Apply, 85);
         self.savestate_post_load();
-        crate::savestate::op_finish_load(data.len());
+        crate::savestate::op_finish_load(bytes);
         true
     }
 
@@ -215,7 +220,7 @@ impl Emu {
         match self.save_state(screenshot) {
             Some(data) => {
                 crate::savestate::op_report(crate::savestate::OpPhase::Write, 95);
-                match std::fs::write(&path, &data) {
+                match crate::save_file::write_file(&path, &data) {
                     Ok(()) => {
                         crate::logging::info_println!("Savestate ({} bytes) written to {path:?}", data.len());
                         crate::savestate::op_finish_save(data.len());

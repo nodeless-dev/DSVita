@@ -32,10 +32,9 @@ pub struct Wram {
 
 impl crate::savestate::Savestate for Wram {
     fn savestate(&mut self, state: &mut crate::savestate::SavestateContext) {
-        self.cnt.savestate(state);
-        if self.cnt > 3 {
+        if state.field(&mut self.cnt) > 3 {
             state.set_error();
-        } else if !state.is_save() {
+        } else if state.applying() {
             self.init_maps();
         }
     }

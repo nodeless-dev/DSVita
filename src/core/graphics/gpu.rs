@@ -135,12 +135,19 @@ pub struct Gpu {
     pub disp_cap_cnt: DispCapCnt,
     #[savestate(skip)]
     frame_rate_counter: FrameRateCounter,
+    #[savestate(with = "state_scanline")]
     pub v_count: u16,
     pub gpu_2d_regs_a: Gpu2DRegisters,
     pub gpu_2d_regs_b: Gpu2DRegisters,
     pub gpu_3d_regs: Gpu3DRegisters,
     #[savestate(with = "savestate_renderer_3d_registers")]
     pub renderer: PtrWrapper<GpuRenderer>,
+}
+
+fn state_scanline(value: &mut u16, state: &mut crate::savestate::SavestateContext) {
+    if state.field(value) >= 263 {
+        state.set_error();
+    }
 }
 
 // Not the renderer itself: only the 3d display registers it holds, see savestate_registers
@@ -364,17 +371,17 @@ impl Emu {
 
         // Vblank entry (same point the pause menu parks the cpu thread), with all gpu
         // events rescheduled so both save and in-session load see/restore a consistent
-        // scheduler; the hook sits between jit execute calls, so the full jit reset a
-        // load performs has no compiled frames on the stack
+        // scheduler. A nested JIT scheduler must unwind before running the new PC.
         if unlikely(self.gpu.v_count == 192) {
             if let Some(request) = crate::savestate::take_request() {
                 match request {
                     crate::savestate::SavestateRequest::Save { screenshot } => self.savestate_to_file(&screenshot),
                     crate::savestate::SavestateRequest::Load { data } => {
                         if self.load_state(data) {
+                            self.state_loaded = true;
                             crate::logging::info_println!("Savestate loaded");
                         } else {
-                            crate::logging::info_println!("Savestate load failed (corrupt or arm7 emulation mismatch)");
+                            crate::logging::info_println!("Savestate load failed");
                         }
                     }
                 }

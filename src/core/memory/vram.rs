@@ -10,7 +10,7 @@ use bilge::prelude::*;
 use paste::paste;
 use static_assertions::{const_assert, const_assert_eq};
 use std::cmp::min;
-use std::hint::{assert_unchecked, unreachable_unchecked};
+use std::hint::assert_unchecked;
 use std::intrinsics::likely;
 
 const BANK_SECTION_SHIFT: usize = 12;
@@ -498,9 +498,15 @@ pub struct Vram {
 
 impl crate::savestate::Savestate for Vram {
     fn savestate(&mut self, state: &mut crate::savestate::SavestateContext) {
-        self.cnt.savestate(state);
+        let cnt = state.field(&mut self.cnt);
+        for (reg, max) in cnt.into_iter().zip([3, 3, 4, 4, 4, 5, 5, 2, 3]) {
+            if reg & 0x80 != 0 && reg & 7 > max {
+                state.set_error();
+                return;
+            }
+        }
         self.banks.mem.savestate(state);
-        if !state.is_save() {
+        if state.applying() {
             self.banks.dirty_sections = !Bitset::new();
             self.rebuild_maps();
         }
@@ -535,7 +541,7 @@ impl Vram {
                         self.maps.tex_rear_plane_img[ofs] = VramMap::new(VramBanks::get_a());
                         self.maps.tex_rear_plane_img_banks[ofs] = 0;
                     }
-                    _ => unsafe { unreachable_unchecked() },
+                    _ => {}
                 }
             }
         }
@@ -561,7 +567,7 @@ impl Vram {
                         self.maps.tex_rear_plane_img[ofs] = VramMap::new(VramBanks::get_b());
                         self.maps.tex_rear_plane_img_banks[ofs] = 1;
                     }
-                    _ => unsafe { unreachable_unchecked() },
+                    _ => {}
                 }
             }
         }
@@ -591,7 +597,7 @@ impl Vram {
                     4 => {
                         self.maps.bg_b.add::<BANK_C_SIZE>(VramMap::new(VramBanks::get_c()), 0);
                     }
-                    _ => unsafe { unreachable_unchecked() },
+                    _ => {}
                 }
             }
         }
@@ -621,7 +627,7 @@ impl Vram {
                     4 => {
                         self.maps.obj_b.add::<BANK_D_SIZE>(VramMap::new(VramBanks::get_d()), 0);
                     }
-                    _ => unsafe { unreachable_unchecked() },
+                    _ => {}
                 }
             }
         }
@@ -653,7 +659,7 @@ impl Vram {
                             self.maps.bg_ext_palette_a[i] = vram_map.extract_section(i);
                         }
                     }
-                    _ => unsafe { unreachable_unchecked() },
+                    _ => {}
                 }
             }
         }
@@ -690,7 +696,7 @@ impl Vram {
                     5 => {
                         self.maps.obj_ext_palette_a = VramMap::<BANK_F_SIZE>::new(VramBanks::get_f()).extract_section(0);
                     }
-                    _ => unsafe { unreachable_unchecked() },
+                    _ => {}
                 }
             }
         }
@@ -729,7 +735,7 @@ impl Vram {
                     5 => {
                         self.maps.obj_ext_palette_a = VramMap::<BANK_G_SIZE>::new(VramBanks::get_g()).extract_section(0);
                     }
-                    _ => unsafe { unreachable_unchecked() },
+                    _ => {}
                 }
             }
         }
@@ -753,7 +759,7 @@ impl Vram {
                             self.maps.bg_ext_palette_b[i] = vram_map.extract_section(i);
                         }
                     }
-                    _ => unsafe { unreachable_unchecked() },
+                    _ => {}
                 }
             }
         }
@@ -777,7 +783,7 @@ impl Vram {
                     3 => {
                         self.maps.obj_ext_palette_b = VramMap::<BANK_I_SIZE>::new(VramBanks::get_i()).extract_section(0);
                     }
-                    _ => unsafe { unreachable_unchecked() },
+                    _ => {}
                 }
             }
         }

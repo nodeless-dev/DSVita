@@ -318,21 +318,25 @@ crate::savestate::impl_savestate_bytes!(SoundCnt, SoundCapCnt, MainSoundCnt);
 impl Savestate for SpuChannel {
     fn savestate(&mut self, state: &mut crate::savestate::SavestateContext) {
         self.cnt.savestate(state);
-        self.sad.savestate(state);
+        let addr = state.field(&mut self.sad);
         self.tmr.savestate(state);
         self.pnt.savestate(state);
         self.len.savestate(state);
         let mut current_offset = (self.sad_current - self.sad_ptr) as u32;
-        current_offset.savestate(state);
-        if !state.is_save() {
+        let offset = state.field(&mut current_offset);
+        if addr > 0x07fffffc || addr & 3 != 0 || offset as usize >= crate::core::memory::regions::TOTAL_MEM_SIZE as usize {
+            state.set_error();
+        }
+        if state.applying() {
             self.sad_ptr = 0;
             self.sad_current = current_offset as usize;
         }
         self.tmr_current.savestate(state);
         self.adpcm_value.savestate(state);
         self.adpcm_loop_value.savestate(state);
-        self.adpcm_index.savestate(state);
-        self.adpcm_loop_index.savestate(state);
+        if state.field(&mut self.adpcm_index) > 88 || state.field(&mut self.adpcm_loop_index) > 88 {
+            state.set_error();
+        }
         self.adpcm_toggle.savestate(state);
         self.active.savestate(state);
     }
@@ -341,11 +345,14 @@ impl Savestate for SpuChannel {
 impl Savestate for SoundCapChannel {
     fn savestate(&mut self, state: &mut crate::savestate::SavestateContext) {
         self.cnt.savestate(state);
-        self.dad.savestate(state);
+        let addr = state.field(&mut self.dad);
         self.len.savestate(state);
         let mut current_offset = (self.dad_current - self.dad_ptr) as u32;
-        current_offset.savestate(state);
-        if !state.is_save() {
+        let offset = state.field(&mut current_offset);
+        if addr > 0x07fffffc || addr & 3 != 0 || offset as usize >= crate::core::memory::regions::TOTAL_MEM_SIZE as usize {
+            state.set_error();
+        }
+        if state.applying() {
             self.dad_ptr = 0;
             self.dad_current = current_offset as usize;
         }

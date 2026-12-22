@@ -262,7 +262,14 @@ fn execute_jit<const ARM7_HLE: bool>(jit_asm_arm9: &mut JitAsm, jit_asm_arm7: &m
     loop {
         let arm9_cycles = if !jit_asm_arm9.emu.cpu_is_halted(ARM9) {
             unsafe { CURRENT_RUNNING_CPU = ARM9 };
-            (jit_asm_arm9.execute::<{ ARM9 }>() + 1) >> 1
+            let elapsed = jit_asm_arm9.execute::<{ ARM9 }>();
+            // A load from a nested scheduler replaces both PCs and the clock.
+            // Start the restored timeline without charging the previous slice.
+            if unlikely(std::mem::take(&mut jit_asm_arm9.emu.state_loaded)) {
+                jit_asm_arm7.runtime_data.set_idle_loop(false);
+                continue;
+            }
+            (elapsed + 1) >> 1
         } else {
             0
         };
@@ -293,6 +300,9 @@ fn execute_jit<const ARM7_HLE: bool>(jit_asm_arm9: &mut JitAsm, jit_asm_arm7: &m
             jit_asm_arm7.runtime_data.set_idle_loop(false);
         }
 
+        if unlikely(std::mem::take(&mut jit_asm_arm9.emu.state_loaded)) {
+            continue;
+        }
         jit_asm_arm9.emu.regs_3d_run_cmds(jit_asm_arm9.emu.cm.get_cycles());
 
         if unlikely(jit_asm_arm9.emu.gpu.renderer.is_quit()) {
@@ -521,7 +531,7 @@ pub fn actual_main() {
 
         let audio_queue = sound_sampler.start(emu_unsafe.get_mut().settings.audio_stretching());
 
-        let savestate = presenter.get_savestate_path().and_then(|path| match std::fs::read(&path) {
+        let savestate = presenter.get_savestate_path().and_then(|path| match savestate::read_file(&path) {
             Ok(data) => Some(data),
             Err(err) => {
                 eprintln!("Failed to read savestate {path:?}: {err}");
@@ -762,7 +772,7 @@ pub fn actual_main() {
                                     savestate::OpView::Working { phase, progress } => presenter.present_savestate_progress(gpu_renderer, phase.label(), progress as usize),
                                     savestate::OpView::DoneSave { bytes } => break format!("Savestate saved ({:.1} MB)", bytes as f64 / (1024.0 * 1024.0)),
                                     savestate::OpView::DoneLoad { bytes } => break format!("Savestate loaded ({:.1} MB)", bytes as f64 / (1024.0 * 1024.0)),
-                                    savestate::OpView::Failed => break "Savestate operation failed".to_string(),
+                                    savestate::OpView::Failed(message) => break message.to_string(),
                                 }
                             };
                             savestate::op_clear();

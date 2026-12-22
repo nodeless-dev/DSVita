@@ -1,9 +1,10 @@
 use crate::utils::{HeapArray, HeapMem};
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::{ptr, slice};
+use xxhash_rust::xxh32::xxh32;
 
 // Quick-save trigger (F11 / SIGUSR1): a bare atomic so the signal handler stays signal-safe
 static SAVE_REQUEST: AtomicBool = AtomicBool::new(false);
@@ -52,6 +53,7 @@ const OP_DONE_SAVE: u8 = 2;
 const OP_DONE_LOAD: u8 = 3;
 const OP_FAILED: u8 = 4;
 
+static FAILURE: Mutex<&'static str> = Mutex::new("Savestate operation failed");
 static OP_STATE: AtomicU8 = AtomicU8::new(OP_IDLE);
 static OP_PHASE: AtomicU8 = AtomicU8::new(0);
 static OP_PROGRESS: AtomicU8 = AtomicU8::new(0);
@@ -92,7 +94,7 @@ pub enum OpView {
     Working { phase: OpPhase, progress: u8 },
     DoneSave { bytes: u32 },
     DoneLoad { bytes: u32 },
-    Failed,
+    Failed(&'static str),
 }
 
 pub fn op_begin() {
@@ -132,7 +134,13 @@ pub fn op_finish_load(bytes: usize) {
 }
 
 pub fn op_fail() {
+    fail_with("Savestate operation failed");
+}
+
+pub fn fail_with(message: &'static str) {
+    eprintln!("{message}");
     if OP_STATE.load(Ordering::Relaxed) == OP_WORKING {
+        *FAILURE.lock().unwrap() = message;
         OP_STATE.store(OP_FAILED, Ordering::Release);
     }
 }
@@ -145,7 +153,7 @@ pub fn op_poll() -> OpView {
         OP_DONE_LOAD => OpView::DoneLoad {
             bytes: OP_BYTES.load(Ordering::Relaxed),
         },
-        OP_FAILED => OpView::Failed,
+        OP_FAILED => OpView::Failed(*FAILURE.lock().unwrap()),
         _ => OpView::Working {
             phase: OpPhase::from_u8(OP_PHASE.load(Ordering::Relaxed)),
             progress: OP_PROGRESS.load(Ordering::Relaxed),
@@ -156,50 +164,73 @@ pub fn op_poll() -> OpView {
 pub use dsvita_macros::Savestate;
 
 pub const SAVESTATE_MAGIC: u32 = u32::from_le_bytes(*b"DSVS");
-pub const SAVESTATE_VERSION: u16 = 3;
+pub const SAVESTATE_VERSION: u16 = 4;
+const CORRUPT: &str = "Corrupt or truncated savestate";
+const INCOMPATIBLE: &str = "Unsupported savestate version";
+const WRONG_MODE: &str = "Savestate uses a different ARM7 mode";
+const WRONG_ROM: &str = "Savestate belongs to a different ROM";
 
-// File layout: magic u32 | version u16 | arm7_emu u8 | screenshot_len u32 | screenshot |
-// deflate-compressed state. The header stays uncompressed so the list UI can read the
-// screenshot (jpeg) without touching the multi-MB payload; arm7_emu gates loading to the
-// matching emulation mode. Compression is miniz_oxide, which the tree already carries
-// transitively through png.
+// v3: magic, version, ARM7 mode, thumbnail length, thumbnail, raw deflate.
+// v4: same prefix, ROM fingerprint, raw deflate, xxh32 of all preceding bytes.
+// The fingerprint covers the header, file length and both boot programs.
 const HEADER_FIXED_LEN: usize = 11;
-const STATE_DECOMPRESS_LIMIT: usize = 64 << 20;
+const STATE_DECOMPRESS_LIMIT: usize = 32 << 20;
+const MAX_FILE: usize = 36 << 20;
 
 pub struct SavestateMeta {
     pub arm7_emu: u8,
     pub screenshot: Vec<u8>,
+    pub version: u16,
 }
 
-fn parse_fixed_header(fixed: &[u8; HEADER_FIXED_LEN]) -> Option<(u8, usize)> {
-    if u32::from_le_bytes(fixed[0..4].try_into().unwrap()) != SAVESTATE_MAGIC || u16::from_le_bytes(fixed[4..6].try_into().unwrap()) != SAVESTATE_VERSION {
-        return None;
+fn parse_fixed_header(fixed: &[u8; HEADER_FIXED_LEN]) -> Result<(u16, u8, usize), &'static str> {
+    if u32::from_le_bytes(fixed[0..4].try_into().unwrap()) != SAVESTATE_MAGIC {
+        return Err(CORRUPT);
     }
-    let screenshot_len = u32::from_le_bytes(fixed[7..11].try_into().unwrap());
-    if screenshot_len > 16 << 20 {
-        return None;
+    let version = u16::from_le_bytes(fixed[4..6].try_into().unwrap());
+    if !matches!(version, 3 | SAVESTATE_VERSION) {
+        return Err(INCOMPATIBLE);
     }
-    Some((fixed[6], screenshot_len as usize))
+    let len = u32::from_le_bytes(fixed[7..11].try_into().unwrap());
+    if len > 2 << 20 || fixed[6] > 2 {
+        return Err(CORRUPT);
+    }
+    Ok((version, fixed[6], len as usize))
+}
+
+pub fn read_file(path: &Path) -> io::Result<Vec<u8>> {
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    if len > MAX_FILE as u64 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Savestate too large"));
+    }
+    let mut data = vec![0; len as usize];
+    file.read_exact(&mut data)?;
+    Ok(data)
 }
 
 // Header-only read for the savestate list UI
-pub fn peek_meta(path: &Path) -> Option<SavestateMeta> {
-    let mut file = std::fs::File::open(path).ok()?;
+pub fn peek_meta(path: &Path) -> Result<SavestateMeta, &'static str> {
+    let mut file = std::fs::File::open(path).map_err(|_| "Cannot open savestate")?;
     let mut fixed = [0u8; HEADER_FIXED_LEN];
-    file.read_exact(&mut fixed).ok()?;
-    let (arm7_emu, screenshot_len) = parse_fixed_header(&fixed)?;
+    file.read_exact(&mut fixed).map_err(|_| CORRUPT)?;
+    let (version, arm7_emu, screenshot_len) = parse_fixed_header(&fixed)?;
     let mut screenshot = vec![0; screenshot_len];
-    file.read_exact(&mut screenshot).ok()?;
-    Some(SavestateMeta { arm7_emu, screenshot })
+    file.read_exact(&mut screenshot).map_err(|_| CORRUPT)?;
+    Ok(SavestateMeta { arm7_emu, screenshot, version })
 }
 
-pub fn encode_savestate_file(arm7_emu: u8, screenshot: &[u8], state: &[u8], mut on_progress: impl FnMut(usize, usize)) -> Vec<u8> {
+pub fn encode_savestate_file(arm7_emu: u8, rom_id: u32, screenshot: &[u8], state: &[u8], mut on_progress: impl FnMut(usize, usize)) -> Option<Vec<u8>> {
+    if state.len() > STATE_DECOMPRESS_LIMIT || screenshot.len() > 2 << 20 {
+        return None;
+    }
     let mut out = Vec::with_capacity(HEADER_FIXED_LEN + screenshot.len() + state.len() / 4);
     out.extend_from_slice(&SAVESTATE_MAGIC.to_le_bytes());
     out.extend_from_slice(&SAVESTATE_VERSION.to_le_bytes());
     out.push(arm7_emu);
     out.extend_from_slice(&(screenshot.len() as u32).to_le_bytes());
     out.extend_from_slice(screenshot);
+    out.extend_from_slice(&rom_id.to_le_bytes());
 
     // Level 1: the payload is dominated by sparse guest ram, which even the fastest
     // level shrinks massively, and saves happen on the vita's cpu. Streamed in
@@ -227,40 +258,43 @@ pub fn encode_savestate_file(arm7_emu: u8, screenshot: &[u8], state: &[u8], mut 
                     out.resize(grow * 2, 0);
                 }
             }
-            // Can't happen with valid flags on a fresh compressor
-            _ => {
-                debug_assert!(false, "savestate deflate failed: {status:?}");
-                break;
-            }
+            _ => return None,
         }
     }
     out.truncate(out_pos);
-    out
+    out.extend_from_slice(&xxh32(&out, 0).to_le_bytes());
+    Some(out)
 }
 
-// The decompressed state stream, or None on corrupt input, version mismatch or a
-// state taken under a different arm7 emulation mode
-pub fn decode_savestate_file(data: &[u8], expected_arm7_emu: u8) -> Option<Vec<u8>> {
-    if data.len() < HEADER_FIXED_LEN {
-        return None;
+pub fn decode_savestate_file(data: &[u8], expected_arm7_emu: u8, rom_id: u32) -> Result<Vec<u8>, &'static str> {
+    let fixed = data.first_chunk::<HEADER_FIXED_LEN>().ok_or(CORRUPT)?;
+    let (version, mode, screenshot_len) = parse_fixed_header(fixed)?;
+    if mode != expected_arm7_emu {
+        return Err(WRONG_MODE);
     }
-    let (arm7_emu, screenshot_len) = parse_fixed_header(data[0..HEADER_FIXED_LEN].try_into().unwrap())?;
-    if arm7_emu != expected_arm7_emu {
-        return None;
+    let mut payload = data.get(HEADER_FIXED_LEN + screenshot_len..).ok_or(CORRUPT)?;
+    if version == SAVESTATE_VERSION {
+        if payload.len() < 8 {
+            return Err(CORRUPT);
+        }
+        let hash = u32::from_le_bytes(data.last_chunk::<4>().copied().unwrap());
+        if xxh32(&data[..data.len() - 4], 0) != hash {
+            return Err(CORRUPT);
+        }
+        if payload[..4] != rom_id.to_le_bytes() {
+            return Err(WRONG_ROM);
+        }
+        payload = &payload[4..payload.len() - 4];
     }
-    let state_offset = HEADER_FIXED_LEN.checked_add(screenshot_len)?;
-    let compressed = data.get(state_offset..)?;
-    miniz_oxide::inflate::decompress_to_vec_with_limit(compressed, STATE_DECOMPRESS_LIMIT).ok()
+    miniz_oxide::inflate::decompress_to_vec_with_limit(payload, STATE_DECOMPRESS_LIMIT).map_err(|_| CORRUPT)
 }
 
-// Single context drives both directions so save and load can never drift apart:
-// the same #[derive(Savestate)] field walk either appends to or consumes from buf.
-// Load never panics on corrupt input; it sets the error flag, subsequent ops no-op
-// and the caller checks is_load_successful before using the emu state.
+// The same derived field walk saves, checks and applies a state.
 pub struct SavestateContext {
     buf: Vec<u8>,
     pos: usize,
     save: bool,
+    validating: bool,
     error: bool,
 }
 
@@ -271,16 +305,51 @@ impl SavestateContext {
             buf: Vec::with_capacity(8 << 20),
             pos: 0,
             save: true,
+            validating: false,
             error: false,
         }
     }
 
-    pub fn new_load(data: Vec<u8>) -> Self {
+    fn new_load(data: Vec<u8>) -> Self {
         SavestateContext {
             buf: data,
             pos: 0,
             save: false,
+            validating: true,
             error: false,
+        }
+    }
+
+    // A read-only pass checks the entire layout, including variable-length
+    // fields. Rewind the same bytes and only then allow writes or host fixups.
+    pub fn load_checked(data: Vec<u8>, mut walk: impl FnMut(&mut Self)) -> bool {
+        let mut state = Self::new_load(data);
+        walk(&mut state);
+        if !state.is_load_successful() {
+            return false;
+        }
+        state.pos = 0;
+        state.validating = false;
+        walk(&mut state);
+        state.is_load_successful()
+    }
+
+    pub fn applying(&self) -> bool {
+        !self.save && !self.validating
+    }
+
+    // Numeric fields needed to validate a length, index or hardware register.
+    // Return the candidate value without modifying the live field in preflight.
+    pub fn field<T: Copy>(&mut self, value: &mut T) -> T {
+        if self.validating {
+            let mut local = *value;
+            self.validating = false;
+            self.bytes_of(&mut local);
+            self.validating = true;
+            local
+        } else {
+            self.bytes_of(value);
+            *value
         }
     }
 
@@ -351,7 +420,9 @@ impl SavestateContext {
                 self.set_error();
                 return;
             }
-            unsafe { ptr::copy_nonoverlapping(self.buf.as_ptr().add(self.pos), value as *mut T as *mut u8, size) };
+            if !self.validating {
+                unsafe { ptr::copy_nonoverlapping(self.buf.as_ptr().add(self.pos), value as *mut T as *mut u8, size) };
+            }
             self.pos += size;
         }
     }
@@ -369,7 +440,9 @@ impl SavestateContext {
                 self.set_error();
                 return;
             }
-            unsafe { ptr::copy_nonoverlapping(self.buf.as_ptr().add(self.pos), values.as_mut_ptr() as *mut u8, size) };
+            if !self.validating {
+                unsafe { ptr::copy_nonoverlapping(self.buf.as_ptr().add(self.pos), values.as_mut_ptr() as *mut u8, size) };
+            }
             self.pos += size;
         }
     }
@@ -413,7 +486,12 @@ impl Savestate for bool {
         if state.is_save() {
             state.put_u8(*self as u8);
         } else {
-            *self = state.take_u8() != 0;
+            let tag = state.take_u8();
+            if tag > 1 {
+                state.set_error();
+            } else if state.applying() {
+                *self = tag != 0;
+            }
         }
     }
 }
@@ -423,16 +501,24 @@ impl Savestate for bool {
 impl Savestate for usize {
     fn savestate(&mut self, state: &mut SavestateContext) {
         let mut value = *self as u64;
-        state.bytes_of(&mut value);
-        *self = value as usize;
+        let candidate = state.field(&mut value);
+        match usize::try_from(candidate) {
+            Ok(value) if state.applying() => *self = value,
+            Err(_) => state.set_error(),
+            _ => {}
+        }
     }
 }
 
 impl Savestate for isize {
     fn savestate(&mut self, state: &mut SavestateContext) {
         let mut value = *self as i64;
-        state.bytes_of(&mut value);
-        *self = value as isize;
+        let candidate = state.field(&mut value);
+        match isize::try_from(candidate) {
+            Ok(value) if state.applying() => *self = value,
+            Err(_) => state.set_error(),
+            _ => {}
+        }
     }
 }
 
@@ -461,68 +547,58 @@ impl<T: Savestate + Default> Savestate for Option<T> {
                 }
                 None => state.put_u8(0),
             }
-        } else if state.take_u8() != 0 {
-            let mut value = T::default();
-            value.savestate(state);
-            *self = Some(value);
         } else {
-            *self = None;
-        }
-    }
-}
-
-impl<T: Savestate + Default> Savestate for Vec<T> {
-    fn savestate(&mut self, state: &mut SavestateContext) {
-        let mut len = self.len() as u32;
-        len.savestate(state);
-        if state.is_save() {
-            for value in self {
-                value.savestate(state);
-            }
-        } else {
-            if state.has_error() {
-                return;
-            }
-            // Corrupt length guard: a valid len can never exceed the file size
-            // (only zero-sized-serialization elements could, which don't belong in a Vec)
-            if len as usize > state.buf.len() {
-                state.set_error();
-                return;
-            }
-            self.clear();
-            self.resize_with(len as usize, T::default);
-            for value in self {
-                value.savestate(state);
+            match state.take_u8() {
+                0 => {
+                    if state.applying() {
+                        *self = None;
+                    }
+                }
+                1 => {
+                    let mut value = T::default();
+                    value.savestate(state);
+                    if state.applying() {
+                        *self = Some(value);
+                    }
+                }
+                _ => state.set_error(),
             }
         }
     }
 }
 
-impl<T: Savestate + Default> Savestate for std::collections::VecDeque<T> {
-    fn savestate(&mut self, state: &mut SavestateContext) {
-        let mut len = self.len() as u32;
-        len.savestate(state);
-        if state.is_save() {
-            for value in self {
-                value.savestate(state);
-            }
-        } else {
-            if state.has_error() {
-                return;
-            }
-            // Same corrupt length guard as Vec
-            if len as usize > state.buf.len() {
-                state.set_error();
-                return;
-            }
-            self.clear();
-            self.resize_with(len as usize, T::default);
-            for value in self {
-                value.savestate(state);
+macro_rules! collection {
+    ($container:ty) => {
+        impl<T: Savestate + Default> Savestate for $container {
+            fn savestate(&mut self, state: &mut SavestateContext) {
+                let len = state.field(&mut (self.len() as u32)) as usize;
+                if !state.is_save() {
+                    if state.has_error() || len > state.load_remaining() || len.saturating_mul(size_of::<T>().max(1)) > STATE_DECOMPRESS_LIMIT {
+                        state.set_error();
+                        return;
+                    }
+                    if !state.applying() {
+                        for _ in 0..len {
+                            T::default().savestate(state);
+                            if state.has_error() {
+                                break;
+                            }
+                        }
+                        return;
+                    }
+                    self.clear();
+                    self.resize_with(len, T::default);
+                }
+                for value in self {
+                    value.savestate(state);
+                }
             }
         }
-    }
+    };
 }
+
+collection!(Vec<T>);
+collection!(std::collections::VecDeque<T>);
 
 impl<T: Savestate> Savestate for HeapMem<T> {
     fn savestate(&mut self, state: &mut SavestateContext) {
@@ -548,9 +624,7 @@ mod tests {
     }
 
     fn load<T: Savestate>(value: &mut T, data: Vec<u8>) -> bool {
-        let mut state = SavestateContext::new_load(data);
-        value.savestate(&mut state);
-        state.is_load_successful()
+        SavestateContext::load_checked(data, |state| value.savestate(state))
     }
 
     #[derive(Savestate, Debug, PartialEq, Default)]
@@ -623,7 +697,9 @@ mod tests {
     fn complemented(value: &mut u32, state: &mut SavestateContext) {
         let mut stored = !*value;
         state.bytes_of(&mut stored);
-        *value = !stored;
+        if state.applying() {
+            *value = !stored;
+        }
     }
 
     #[derive(Savestate)]
@@ -796,6 +872,33 @@ mod tests {
     }
 
     #[test]
+    fn preflight_preserves_live_state_on_late_failure() {
+        let mut source = Nested {
+            plain: plain(),
+            opt: Some(12),
+            empty_opt: None,
+            vec: vec![4, 5],
+            boxed: Box::new(9),
+        };
+        let good = save(&mut source);
+        for end in 0..good.len() {
+            let mut running = Nested::default();
+            assert!(!load(&mut running, good[..end].to_vec()));
+            assert_eq!(running, Nested::default());
+        }
+        for pos in [6, 27] {
+            let mut bytes = good.clone();
+            bytes[pos] = 2;
+            let mut running = Nested::default();
+            assert!(!load(&mut running, bytes));
+            assert_eq!(running, Nested::default());
+        }
+        let mut mode = DataEnum::Empty;
+        assert!(!load(&mut mode, vec![1, 0, 0, 0, 1, 9]));
+        assert_eq!(mode, DataEnum::Empty);
+    }
+
+    #[test]
     fn corrupt_vec_len_errors() {
         let mut data = Vec::new();
         data.extend_from_slice(&u32::MAX.to_le_bytes());
@@ -813,30 +916,37 @@ mod tests {
         state_bytes[60000] = 99;
 
         let mut progress_calls = 0;
-        let file = encode_savestate_file(2, &screenshot, &state_bytes, |done, total| {
+        let file = encode_savestate_file(2, 123, &screenshot, &state_bytes, |done, total| {
             assert!(done <= total);
             progress_calls += 1;
-        });
+        })
+        .unwrap();
         assert!(progress_calls > 0);
         assert!(file.len() < state_bytes.len() / 2);
 
-        assert_eq!(decode_savestate_file(&file, 2).unwrap(), state_bytes);
+        assert_eq!(decode_savestate_file(&file, 2, 123).unwrap(), state_bytes);
 
         // Chunked encode must produce the exact one-shot compress_to_vec format
         let reference = miniz_oxide::deflate::compress_to_vec(&state_bytes, 1);
-        assert_eq!(&file[11 + screenshot.len()..], &reference[..]);
+        let start = HEADER_FIXED_LEN + screenshot.len();
+        assert_eq!(&file[start + 4..file.len() - 4], &reference[..]);
 
-        // arm7 emulation mode mismatch is rejected
-        assert!(decode_savestate_file(&file, 0).is_none());
-
-        let mut bad_magic = file.clone();
-        bad_magic[0] ^= 0xFF;
-        assert!(decode_savestate_file(&bad_magic, 2).is_none());
-
-        // corrupt compressed payload
-        let mut bad_state = file.clone();
-        let len = bad_state.len();
-        bad_state.truncate(len - 8);
-        assert!(decode_savestate_file(&bad_state, 2).is_none());
+        let mut legacy = file[..start].to_vec();
+        legacy[4..6].copy_from_slice(&3u16.to_le_bytes());
+        legacy.extend_from_slice(&reference);
+        assert_eq!(decode_savestate_file(&legacy, 2, 0).unwrap(), state_bytes);
+        assert_eq!(decode_savestate_file(&file, 0, 123), Err(WRONG_MODE));
+        assert_eq!(decode_savestate_file(&file, 2, 42), Err(WRONG_ROM));
+        let mut newer = file.clone();
+        newer[4] = 5;
+        assert_eq!(decode_savestate_file(&newer, 2, 123), Err(INCOMPATIBLE));
+        for offset in [0, 6, 8, 11, start, start + 5, file.len() - 1] {
+            let mut bad = file.clone();
+            bad[offset] ^= 0xff;
+            assert_eq!(decode_savestate_file(&bad, 2, 123), Err(CORRUPT));
+        }
+        for end in 0..file.len() {
+            assert!(decode_savestate_file(&file[..end], 2, 123).is_err());
+        }
     }
 }

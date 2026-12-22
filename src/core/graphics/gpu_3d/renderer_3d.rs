@@ -392,7 +392,7 @@ impl Gpu3DRenderer {
     // the io writes themselves
     pub fn savestate_registers(&mut self, state: &mut SavestateContext) {
         self.inners[1].savestate(state);
-        if !state.is_save() {
+        if state.applying() {
             self.invalidate();
         }
     }

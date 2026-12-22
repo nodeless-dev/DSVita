@@ -91,12 +91,29 @@ impl From<u8> for EventType {
     }
 }
 
+// Set bits index the unchecked scheduler tables from the most significant
+// bit down. The main event loop always needs at least one pending event.
+fn state_events(value: &mut u32, state: &mut crate::savestate::SavestateContext) {
+    let mask = state.field(value);
+    if mask == 0 || mask << (Last as u32) != 0 {
+        state.set_error();
+    }
+}
+
+fn state_imm_events(value: &mut u32, state: &mut crate::savestate::SavestateContext) {
+    if state.field(value) << (Dma3Arm7 as u32 + 1) != 0 {
+        state.set_error();
+    }
+}
+
 #[derive(Savestate)]
 pub struct CycleManager {
     cycle_count: u32,
     events: [u32; Last as usize],
     next_event_cycle: u32,
+    #[savestate(with = "state_events")]
     active_events: u32,
+    #[savestate(with = "state_imm_events")]
     active_imm_events: u32,
     // Due cycle of the event currently being dispatched, valid only inside a handler.
     // Periodic handlers reschedule via schedule_from_due instead of the dispatch-time
@@ -258,6 +275,10 @@ impl Emu {
                 self.cm.current_event_due = event_cycle;
                 let func = unsafe { LUT.get_unchecked(event_index) };
                 func(self);
+                // Discard the old event mask after an in-session load.
+                if unlikely(event_index == EventType::GpuScanline355 as usize && self.state_loaded) {
+                    return true;
+                }
             } else if event_cycle < self.cm.next_event_cycle {
                 self.cm.next_event_cycle = event_cycle;
             }
