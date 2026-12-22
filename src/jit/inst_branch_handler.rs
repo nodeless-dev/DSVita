@@ -10,6 +10,24 @@ use std::hint::assert_unchecked;
 use std::intrinsics::{likely, unlikely};
 use std::mem;
 
+#[inline(always)]
+fn dispatch_events<const ARM7_HLE: bool>(asm: &mut JitAsm) {
+    if asm.emu.cm_check_events() {
+        // A tight compiled loop can service every vblank here without ever
+        // returning to execute_jit. Let shutdown join the CPU and flush saves.
+        if unlikely(asm.emu.gpu.renderer.is_quit()) {
+            if IS_DEBUG {
+                asm.runtime_data.set_branch_out_pc(ARM9.thread_regs().pc);
+            }
+            unsafe { exit_guest_context!(asm) };
+        }
+        if !ARM7_HLE {
+            let jit_asm_arm7 = unsafe { get_jit_asm_ptr::<{ ARM7 }>().as_mut_unchecked() };
+            jit_asm_arm7.runtime_data.set_idle_loop(false);
+        }
+    }
+}
+
 pub extern "C" fn run_scheduler<const ARM7_HLE: bool>(asm: *mut JitAsm, current_pc: u32) {
     let asm = unsafe { asm.as_mut_unchecked() };
     debug_println!("{ARM9:?} run scheduler at {current_pc:x} target pc {:x}", ARM9.thread_regs().pc);
@@ -31,10 +49,7 @@ pub extern "C" fn run_scheduler<const ARM7_HLE: bool>(asm: *mut JitAsm, current_
     asm.runtime_data.accumulated_cycles = 0;
 
     asm.emu.cm.add_cycles(cycles);
-    if asm.emu.cm_check_events() && !ARM7_HLE {
-        let jit_asm_arm7 = unsafe { get_jit_asm_ptr::<{ ARM7 }>().as_mut_unchecked() };
-        jit_asm_arm7.runtime_data.set_idle_loop(false);
-    }
+    dispatch_events::<ARM7_HLE>(asm);
     asm.emu.regs_3d_run_cmds(asm.emu.cm.get_cycles());
     asm.emu.breakout_imm = false;
 }
@@ -53,10 +68,7 @@ fn run_scheduler_idle_loop<const ARM7_HLE: bool>(asm: &mut JitAsm) {
         unsafe { CURRENT_RUNNING_CPU = ARM9 };
     }
 
-    if asm.emu.cm_check_events() && !ARM7_HLE {
-        let jit_asm_arm7 = unsafe { get_jit_asm_ptr::<{ ARM7 }>().as_mut_unchecked() };
-        jit_asm_arm7.runtime_data.set_idle_loop(false);
-    }
+    dispatch_events::<ARM7_HLE>(asm);
     asm.emu.regs_3d_run_cmds(asm.emu.cm.get_cycles());
 }
 
