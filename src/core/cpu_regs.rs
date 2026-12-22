@@ -108,9 +108,7 @@ impl Emu {
             self.cpu_schedule_interrupt(cpu);
             // Make sure to run the interrupt as soon as possible
             let asm = unsafe { (cpu.jit_asm_addr() as *mut JitAsm).as_mut_unchecked() };
-            if asm.runtime_data.accumulated_cycles < cpu.max_branch_loop_cycle_count() as u16 {
-                asm.runtime_data.accumulated_cycles = cpu.max_branch_loop_cycle_count() as u16;
-            }
+            asm.runtime_data.force_scheduler(cpu.max_branch_loop_cycle_count() as u16);
         }
     }
 

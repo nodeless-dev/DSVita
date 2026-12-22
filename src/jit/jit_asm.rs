@@ -257,6 +257,9 @@ pub struct JitRuntimeData {
     pub pre_cycle_count_sum: u16,
     data_packed: JitRuntimeDataPacked,
     return_stack_ptr: u8,
+    // Occupies alignment padding before return_stack. Emitted code still
+    // compares accumulated_cycles directly against the scheduler threshold.
+    forced_cycles: u16,
     pub return_stack: [u32; RETURN_STACK_SIZE],
     pub host_sp: usize,
     pub interrupt_sp: usize,
@@ -270,6 +273,7 @@ impl JitRuntimeData {
         JitRuntimeData {
             pre_cycle_count_sum: 0,
             accumulated_cycles: 0,
+            forced_cycles: 0,
             host_sp: 0,
             return_stack_ptr: 0,
             data_packed: JitRuntimeDataPacked::from(0),
@@ -312,6 +316,19 @@ impl JitRuntimeData {
 
     pub const fn get_pre_cycle_count_sum_offset() -> usize {
         mem::offset_of!(JitRuntimeData, pre_cycle_count_sum)
+    }
+
+    pub fn force_scheduler(&mut self, threshold: u16) {
+        if self.accumulated_cycles < threshold {
+            self.forced_cycles += threshold - self.accumulated_cycles;
+            self.accumulated_cycles = threshold;
+        }
+    }
+
+    #[inline(always)]
+    pub fn take_real_accumulated(&mut self) -> u16 {
+        let cycles = mem::take(&mut self.accumulated_cycles);
+        cycles - mem::take(&mut self.forced_cycles)
     }
 
     pub const fn get_accumulated_cycles_offset() -> usize {
@@ -777,7 +794,7 @@ fn execute_internal<const CPU: CpuType>(guest_pc: u32) -> u16 {
             asm.runtime_data.set_branch_out_pc(u32::MAX);
         }
         asm.runtime_data.pre_cycle_count_sum = 0;
-        asm.runtime_data.accumulated_cycles = 0;
+        asm.runtime_data.take_real_accumulated();
         asm.runtime_data.clear_return_stack_ptr();
         asm.runtime_data.data_packed = JitRuntimeDataPacked::from(0);
         asm.emu.breakout_imm = false;
@@ -817,7 +834,7 @@ fn execute_internal<const CPU: CpuType>(guest_pc: u32) -> u16 {
         debug_inst_info::<CPU>(asm.emu, asm.runtime_data.get_branch_out_pc(), &format!("breakout\n\t{CPU:?} {inst_info:?}"));
     }
 
-    asm.runtime_data.accumulated_cycles
+    asm.runtime_data.take_real_accumulated()
 }
 
 #[repr(C)]
@@ -945,5 +962,25 @@ unsafe extern "C" fn debug_enter_block<const CPU: CpuType>(pc: u32) {
     let asm = get_jit_asm_ptr::<CPU>();
     if BRANCH_LOG {
         debug_inst_info::<CPU>((*asm).emu, pc, "enter block");
+    }
+}
+
+#[cfg(test)]
+mod cycle_tests {
+    use super::*;
+
+    #[test]
+    fn forcing_interrupts_preserves_work_before_and_after_the_request() {
+        let mut data = JitRuntimeData::new();
+        data.accumulated_cycles = 5;
+        data.force_scheduler(128);
+        data.force_scheduler(128);
+        assert_eq!(data.accumulated_cycles, 128);
+        data.accumulated_cycles += 11;
+        assert_eq!(data.take_real_accumulated(), 16);
+        assert_eq!(data.take_real_accumulated(), 0);
+        data.accumulated_cycles = 150;
+        data.force_scheduler(128);
+        assert_eq!(data.take_real_accumulated(), 150);
     }
 }

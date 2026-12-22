@@ -269,7 +269,7 @@ fn execute_jit<const ARM7_HLE: bool>(jit_asm_arm9: &mut JitAsm, jit_asm_arm7: &m
                 jit_asm_arm7.runtime_data.set_idle_loop(false);
                 continue;
             }
-            (elapsed + 1) >> 1
+            elapsed.div_ceil(2)
         } else {
             0
         };

@@ -32,10 +32,10 @@ pub extern "C" fn run_scheduler<const ARM7_HLE: bool>(asm: *mut JitAsm, current_
     let asm = unsafe { asm.as_mut_unchecked() };
     debug_println!("{ARM9:?} run scheduler at {current_pc:x} target pc {:x}", ARM9.thread_regs().pc);
 
+    let arm9_cycles = asm.runtime_data.take_real_accumulated().div_ceil(2);
     let cycles = if ARM7_HLE {
-        (asm.runtime_data.accumulated_cycles + 1) >> 1
+        arm9_cycles
     } else {
-        let arm9_cycles = (asm.runtime_data.accumulated_cycles + 1) >> 1;
         let jit_asm_arm7 = unsafe { get_jit_asm_ptr::<{ ARM7 }>().as_mut_unchecked() };
         let arm7_cycles = if !asm.emu.cpu_is_halted(ARM7) && !jit_asm_arm7.runtime_data.is_idle_loop() {
             unsafe { CURRENT_RUNNING_CPU = ARM7 };
@@ -46,7 +46,7 @@ pub extern "C" fn run_scheduler<const ARM7_HLE: bool>(asm: *mut JitAsm, current_
         unsafe { CURRENT_RUNNING_CPU = ARM9 };
         min(arm9_cycles.wrapping_sub(1), arm7_cycles.wrapping_sub(1)).wrapping_add(1)
     };
-    asm.runtime_data.accumulated_cycles = 0;
+    asm.runtime_data.take_real_accumulated();
 
     asm.emu.cm.add_cycles(cycles);
     dispatch_events::<ARM7_HLE>(asm);
@@ -207,7 +207,7 @@ pub extern "C" fn handle_idle_loop<const ARM7_HLE: bool>(asm: *mut JitAsm, targe
         handle_interrupt(asm, pc_og, current_pc);
     }
 
-    asm.runtime_data.accumulated_cycles = 0;
+    asm.runtime_data.take_real_accumulated();
     asm.runtime_data.pre_cycle_count_sum = target_pre_cycle_count_sum;
 }
 
