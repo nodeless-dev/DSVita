@@ -72,6 +72,7 @@ mod math;
 mod mmap;
 mod presenter;
 mod ra_context;
+mod save_file;
 mod savestate;
 mod screen_layouts;
 mod screen_overlays;
@@ -509,6 +510,7 @@ pub fn actual_main() {
 
         let last_save_time = Arc::new(Mutex::new(None));
         let last_save_time_clone = last_save_time.clone();
+        let save = cartridge_io.save.clone();
 
         cartridge_io.parse_overlays();
         info_println!("Found {} overlays", cartridge_io.overlays.len());
@@ -629,16 +631,21 @@ pub fn actual_main() {
             .spawn(move || {
                 set_thread_prio_affinity(ThreadPriority::Low, &[ThreadAffinity::Core0, ThreadAffinity::Core1]);
                 let last_save_time = last_save_time_clone;
-                let emu = unsafe { (emu_ptr as *mut Emu).as_mut().unwrap_unchecked() };
-                let cpu_active = cpu_active_clone;
-                'outer: loop {
-                    for _ in 0..6 {
-                        if !cpu_active.load(Ordering::Relaxed) {
-                            break 'outer;
+                loop {
+                    thread::park_timeout(Duration::from_secs(3));
+                    // Shutdown is signalled only after the CPU has finished writing.
+                    let stopping = !cpu_active_clone.load(Ordering::Acquire);
+                    match save.flush() {
+                        Ok(false) => {}
+                        Ok(true) => *last_save_time.lock().unwrap() = Some((std::time::Instant::now(), true)),
+                        Err(err) => {
+                            info_println!("Failed to write save file: {err}");
+                            *last_save_time.lock().unwrap() = Some((std::time::Instant::now(), false));
                         }
-                        thread::sleep(Duration::from_millis(500));
                     }
-                    emu.cartridge.io.flush_save_buf(&last_save_time);
+                    if stopping {
+                        break;
+                    }
                 }
             })
             .unwrap();
@@ -778,6 +785,7 @@ pub fn actual_main() {
 
         cpu_thread.join().unwrap();
         cpu_active.store(false, Ordering::SeqCst);
+        save_thread.thread().unpark();
         audio_out_thread.join().unwrap();
         audio_in_thread.join().unwrap();
         if let Some(process_streams) = process_streams {

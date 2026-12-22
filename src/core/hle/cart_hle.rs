@@ -36,7 +36,7 @@ impl Emu {
                 if self.cartridge.io.save_file_size == 0 {
                     let save_param = self.mem_read::<{ ARM7 }, u32>(self.hle.cart.buffer + 0x4);
                     let save_size_shift = (save_param >> 8) & 0xFF;
-                    self.cartridge.io.resize_save_file(1 << save_size_shift);
+                    self.cartridge.io.resize_save_file(1u32.checked_shl(save_size_shift).unwrap_or(0));
                 }
                 self.arm7_hle_send_ipc_fifo(IpcFifoTag::Filesystem, 0x1, true);
                 self.hle.cart.data_pos = 0;
@@ -47,8 +47,19 @@ impl Emu {
                 let dst = self.mem_read::<{ ARM7 }, u32>(self.hle.cart.buffer + 0x10);
                 let len = self.mem_read::<{ ARM7 }, u32>(self.hle.cart.buffer + 0x14);
 
-                for i in 0..len {
-                    self.mem_write::<{ ARM7 }, u8>(dst + i, self.cartridge.io.read_save_buf((offset + i) & (self.cartridge.io.save_file_size - 1)));
+                let size = self.cartridge.io.save_file_size;
+                if size != 0 && len <= size {
+                    let mut buf = [0; 512];
+                    let mut done = 0;
+                    while done < len {
+                        let addr = offset.wrapping_add(done) & (size - 1);
+                        let count = (len - done).min(size - addr).min(buf.len() as u32);
+                        self.cartridge.io.save.read_slice(addr, &mut buf[..count as usize]);
+                        for i in 0..count {
+                            self.mem_write::<{ ARM7 }, u8>(dst.wrapping_add(done + i), buf[i as usize]);
+                        }
+                        done += count;
+                    }
                 }
 
                 self.arm7_hle_send_ipc_fifo(IpcFifoTag::Filesystem, 0x1, true);
@@ -60,12 +71,19 @@ impl Emu {
                 let offset = self.mem_read::<{ ARM7 }, u32>(self.hle.cart.buffer + 0x10);
                 let len = self.mem_read::<{ ARM7 }, u32>(self.hle.cart.buffer + 0x14);
 
-                let mut buf = vec![0xFF; len as usize];
-                for i in 0..len {
-                    buf[i as usize] = self.mem_read::<{ ARM7 }, u8>(src + i);
+                let size = self.cartridge.io.save_file_size;
+                if size != 0 {
+                    let addr = offset & (size - 1);
+                    let len = len.min(size - addr);
+                    let mut buf = [0; 512];
+                    for start in (0..len).step_by(buf.len()) {
+                        let count = (len - start).min(buf.len() as u32);
+                        for i in 0..count {
+                            buf[i as usize] = self.mem_read::<{ ARM7 }, u8>(src.wrapping_add(start + i));
+                        }
+                        self.cartridge.io.write_save_buf_slice(addr + start, &buf[..count as usize]);
+                    }
                 }
-                let cartridge_io = &mut self.cartridge.io;
-                cartridge_io.write_save_buf_slice(offset & (cartridge_io.save_file_size - 1), &buf);
 
                 self.arm7_hle_send_ipc_fifo(IpcFifoTag::Filesystem, 0x1, true);
                 self.hle.cart.data_pos = 0;

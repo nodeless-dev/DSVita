@@ -1,5 +1,6 @@
 use crate::cartridge_metadata::get_cartridge_metadata;
 use crate::logging::debug_println;
+use crate::save_file::{SaveFile, MAX_SIZE};
 use crate::utils;
 use crate::utils::{rgb5_to_rgb8, HeapArrayU8};
 use static_assertions::const_assert_eq;
@@ -8,11 +9,9 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::hint::assert_unchecked;
 use std::io::{ErrorKind, Seek};
-use std::ops::{Deref, DerefMut};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::Arc;
 use std::{io, mem};
 
 #[repr(C, packed)]
@@ -114,7 +113,6 @@ impl FsOverlayInfoHeader {
     }
 }
 
-const SAVE_SIZES: [u32; 9] = [0x000200, 0x002000, 0x008000, 0x010000, 0x020000, 0x040000, 0x080000, 0x100000, 0x800000];
 const CARTRIDGE_PAGE_SIZE: usize = 4096;
 const MAX_CARTRIDGE_CACHE: usize = 16 * 1024 * 1024;
 
@@ -213,9 +211,8 @@ pub struct CartridgeIo {
     pub header: CartridgeHeader,
     content_pages: BTreeMap<u32, u16>,
     content_cache: HeapArrayU8<MAX_CARTRIDGE_CACHE>,
-    save_file_path: PathBuf,
+    pub save: Arc<SaveFile>,
     pub save_file_size: u32,
-    save_buf: Mutex<(Vec<u8>, bool)>,
     pub overlays: Vec<FsOverlayInfoHeader>,
 }
 
@@ -225,28 +222,8 @@ impl CartridgeIo {
     pub fn from_preview(preview: CartridgePreview, save_file_path: PathBuf) -> io::Result<Self> {
         let mut file = File::open(&preview.file_path)?;
         let file_size = file.stream_len().unwrap() as u32;
-        let mut save_buf = Vec::new();
-
-        let mut save_file_size = File::open(&save_file_path).map_or(0, |mut file| {
-            let save_file_size = file.stream_len().unwrap();
-            save_buf.resize(save_file_size as usize, 0u8);
-            match file.read_at(&mut save_buf, 0) {
-                Ok(_) => save_file_size as u32,
-                Err(_) => {
-                    save_buf.clear();
-                    0
-                }
-            }
-        });
-
-        if let Some(metadata) = get_cartridge_metadata(preview.header.game_code()) {
-            save_buf.resize(metadata.save_size as usize, 0xFF);
-            save_file_size = metadata.save_size;
-        }
-
-        if !SAVE_SIZES.contains(&save_file_size) {
-            save_file_size = 0;
-        }
+        let expected = get_cartridge_metadata(preview.header.game_code()).map_or(0, |m| m.save_size as usize);
+        let (save, save_file_size) = SaveFile::open(save_file_path, expected)?;
 
         Ok(CartridgeIo {
             file,
@@ -256,9 +233,8 @@ impl CartridgeIo {
             header: preview.header,
             content_pages: BTreeMap::default(),
             content_cache: HeapArrayU8::default(),
-            save_file_path,
+            save: Arc::new(save),
             save_file_size,
-            save_buf: Mutex::new((save_buf, false)),
             overlays: Vec::new(),
         })
     }
@@ -335,41 +311,22 @@ impl CartridgeIo {
     }
 
     pub fn resize_save_file(&mut self, new_size: u32) {
-        let mut lock = self.save_buf.lock().unwrap();
-        let (save_buf, _) = lock.deref_mut();
-        save_buf.resize(new_size as usize, 0xFF);
-        self.save_file_size = new_size;
+        if new_size.is_power_of_two() && new_size as usize <= MAX_SIZE {
+            self.save.grow(new_size as usize);
+            self.save_file_size = new_size;
+        }
     }
 
     pub fn read_save_buf(&self, addr: u32) -> u8 {
-        let lock = self.save_buf.lock().unwrap();
-        let (save_buf, _) = lock.deref();
-        save_buf[addr as usize]
+        self.save.read(addr)
     }
 
     pub fn write_save_buf(&self, addr: u32, value: u8) {
-        let mut lock = self.save_buf.lock().unwrap();
-        let (save_buf, dirty) = lock.deref_mut();
-        save_buf[addr as usize] = value;
-        *dirty = true;
+        self.save.write(self.save_file_size, addr, &[value]);
     }
 
     pub fn write_save_buf_slice(&self, addr: u32, buf: &[u8]) {
-        let mut lock = self.save_buf.lock().unwrap();
-        let (save_buf, dirty) = lock.deref_mut();
-        let write_len = min(buf.len(), save_buf.len());
-        save_buf[addr as usize..addr as usize + write_len].copy_from_slice(&buf[..write_len]);
-        *dirty = true;
-    }
-
-    pub fn flush_save_buf(&mut self, last_save_time: &Arc<Mutex<Option<(Instant, bool)>>>) {
-        let mut lock = self.save_buf.lock().unwrap();
-        let (save_buf, dirty) = lock.deref_mut();
-        if *dirty {
-            let success = File::create(&self.save_file_path).is_ok_and(|file| file.write_at(save_buf, 0).is_ok());
-            *last_save_time.lock().unwrap() = Some((Instant::now(), success));
-            *dirty = false;
-        }
+        self.save.write(self.save_file_size, addr, buf);
     }
 
     pub fn parse_overlays(&mut self) {
