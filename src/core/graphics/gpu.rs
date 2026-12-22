@@ -25,6 +25,8 @@ pub const DISPLAY_HEIGHT: usize = 192;
 
 struct FrameRateCounter {
     frame_counter: u16,
+    skip_next: bool,
+    slow: bool,
     fps: Arc<AtomicU16>,
     last_update: Instant,
 }
@@ -33,18 +35,29 @@ impl FrameRateCounter {
     fn new(fps: Arc<AtomicU16>) -> Self {
         FrameRateCounter {
             frame_counter: 0,
+            skip_next: false,
+            slow: false,
             fps,
             last_update: Instant::now(),
         }
     }
 
+    fn skip_display(&mut self, mode: usize, allowed: bool) -> bool {
+        self.skip_next = allowed && (mode == 2 || (mode == 1 && self.slow)) && !self.skip_next;
+        self.skip_next
+    }
+
     fn on_frame_ready(&mut self) {
         self.frame_counter += 1;
         let now = Instant::now();
-        if unlikely(now.duration_since(self.last_update).as_millis() >= 1000) {
-            self.fps.store(self.frame_counter, Ordering::Relaxed);
+        let elapsed = now.duration_since(self.last_update).as_millis() as u64;
+        if unlikely(elapsed >= 1000) {
+            let rate = ((self.frame_counter as u64 * 1000 + elapsed / 2) / elapsed) as u16;
+            self.fps.store(rate, Ordering::Relaxed);
+            // Hysteresis prevents mode changes near a single threshold.
+            self.slow = rate < if self.slow { 59 } else { 54 };
             #[cfg(not(target_os = "vita"))]
-            eprintln!("{}", self.frame_counter);
+            eprintln!("{rate}");
             self.frame_counter = 0;
             self.last_update = now;
         }
@@ -151,6 +164,7 @@ impl Gpu {
     }
 
     pub fn init(&mut self) {
+        self.frame_rate_counter = FrameRateCounter::new(self.frame_rate_counter.fps.clone());
         self.disp_stat = [DispStat::from(0); 2];
         self.pow_cnt1 = PowCnt1::from(0);
         self.disp_cap_cnt = DispCapCnt::from(0);
@@ -311,7 +325,12 @@ impl Emu {
                 for i in 0..2 {
                     self.gpu.disp_stat[i].set_v_blank_flag(false);
                 }
-                self.gpu.renderer.reload_registers(&self.mem.vram);
+                // Only omit the next display snapshot. All scanline events,
+                // DMA, guest frames and SPU samples continue as usual.
+                let allowed = self.settings.geometry_3d_skip() && !self.gpu.disp_cap_cnt.capture_enabled() && !self.gpu.renderer.queued_disp_cap_cnt().capture_enabled();
+                if !self.gpu.frame_rate_counter.skip_display(self.settings.display_frameskip(), allowed) {
+                    self.gpu.renderer.reload_registers(&self.mem.vram);
+                }
             }
             263 => {
                 self.gpu.frame_rate_counter.on_frame_ready();
@@ -365,5 +384,22 @@ impl Emu {
             crate::cheats::apply(self);
             self.input_process_hotkeys();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn frameskip_is_opt_in_and_never_skips_two_frames() {
+        let mut counter = FrameRateCounter::new(Arc::new(AtomicU16::new(0)));
+        assert!(!counter.skip_display(1, true));
+        counter.slow = true;
+        assert!(!counter.skip_display(0, true));
+        assert!(counter.skip_display(1, true));
+        assert!(!counter.skip_display(1, true));
+        assert!(!counter.skip_display(2, false));
+        assert!(counter.skip_display(2, true));
+        assert!(!counter.skip_display(2, true));
     }
 }

@@ -290,6 +290,7 @@ pub(crate) enum SettingId {
     RearTouch,
     ShowDebugStatistics,
     Retroachievements,
+    DisplayFrameskip,
 }
 
 impl SettingId {
@@ -312,6 +313,13 @@ impl SettingId {
             SettingId::Framelimit => Setting::new("Framelimit", "Caps the emulation speed relative to real hardware. Set to 'off' to run as fast as possible.", framelimit_value(), true, SettingGroup::Emulation),
             SettingId::Audio => Setting::new("Audio", "Turn audio off for a small performance boost.", SettingValue::Bool(true), true, SettingGroup::Emulation),
             SettingId::AudioStretching => Setting::new("Audio stretching", "Stretches audio to prevent crackling when a game runs below full speed. Adds a little latency.", SettingValue::Bool(true), true, SettingGroup::Emulation),
+            SettingId::DisplayFrameskip => Setting::new(
+                "Display frameskip",
+                "Skip alternate display updates when slow (Auto) or continuously (1 in 2). Requires Geometry 3D frameskip. Leave off for games using both screens for 3D or display capture.",
+                SettingValue::List(ListInner::new(0, vec!["Off".into(), "Auto".into(), "1 in 2".into()])),
+                true,
+                SettingGroup::Graphics,
+            ),
             SettingId::Geometry3DSkip => Setting::new(
                 "Geometry 3D frameskip",
                 "Skips redundant 3D frames for better performance at the cost of some latency. Turn off if a game has 3D glitches or renders 3D on both screens.",
@@ -474,6 +482,10 @@ impl Settings {
         unsafe { self.0[SettingId::HleOsIrqHandler as usize].value.as_bool().unwrap_unchecked() }
     }
 
+    pub fn display_frameskip(&self) -> usize {
+        self.0[SettingId::DisplayFrameskip as usize].value.as_list().unwrap().0
+    }
+
     pub fn geometry_3d_skip(&self) -> bool {
         unsafe { self.0[SettingId::Geometry3DSkip as usize].value.as_bool().unwrap_unchecked() }
     }
@@ -512,7 +524,7 @@ impl Settings {
     }
 
     pub fn set_framelimit(&mut self, value: u8) {
-        *self.0[SettingId::Framelimit as usize].value.as_list_mut().unwrap().0 = value as usize;
+        *self.0[SettingId::Framelimit as usize].value.as_list_mut().unwrap().0 = value.min(9) as usize;
     }
 
     pub fn set_audio(&mut self, value: bool) {

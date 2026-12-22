@@ -182,9 +182,10 @@ pub struct GpuRenderer {
     sample_2d: bool,
     ready_2d: bool,
 
-    render_time_measure_count: u8,
-    render_time_sum: u32,
-    average_render_time: u32,
+    present_start: Instant,
+    present_count: u32,
+    display_fps: u32,
+    frame_ms: u32,
 
     // The Vita presents at a fixed 960x544 and keeps those dimensions hardcoded (below);
     // only the other platforms need a parameterized present rect (Android letterboxes).
@@ -311,9 +312,10 @@ impl GpuRenderer {
             sample_2d: true,
             ready_2d: false,
 
-            render_time_measure_count: 0,
-            render_time_sum: 0,
-            average_render_time: 0,
+            present_start: Instant::now(),
+            present_count: 0,
+            display_fps: 0,
+            frame_ms: 0,
 
             #[cfg(not(target_os = "vita"))]
             present_rect: (0, 0, PRESENTER_SCREEN_WIDTH as i32, PRESENTER_SCREEN_HEIGHT as i32),
@@ -323,6 +325,10 @@ impl GpuRenderer {
     }
 
     pub fn init(&mut self, stream_top_screen: bool) {
+        self.present_start = Instant::now();
+        self.present_count = 0;
+        self.display_fps = 0;
+        self.frame_ms = 0;
         self.renderer_regs_2d_shared.init();
         self.renderer_3d.init();
         self.common.mem_buf.init();
@@ -672,8 +678,6 @@ impl GpuRenderer {
         }
         self.renderer_2d.set_tex_ptrs(&mut self.gpu_mem_refs);
 
-        let render_time_start = Instant::now();
-
         unsafe {
             let disp_cap_cnt = self.common.disp_cap_cnt[0];
             self.common.mem_buf.rebuild_vram_maps();
@@ -836,7 +840,7 @@ impl GpuRenderer {
 
             if settings.show_debug_stats() {
                 let fps = fps.load(Ordering::Relaxed) as u32;
-                let per = fps * 100 / 60;
+                let per = (fps * 100 + 30) / 60;
 
                 let last_time_saved = *last_save_time.lock().unwrap();
                 let mut info_text = {
@@ -859,11 +863,7 @@ impl GpuRenderer {
 
                 let arm7_emu: &str = settings.arm7_emu().into();
 
-                let text = format!(
-                    "{}ms ({}fps) {arm7_emu}\n{per}% ({fps}/60)\n{info_text}",
-                    self.average_render_time / 1000,
-                    if self.average_render_time == 0 { 0 } else { 1000000 / self.average_render_time }
-                );
+                let text = format!("Speed {per}%  {arm7_emu}\nDisplay {} FPS  {} ms\n{info_text}", self.display_fps, self.frame_ms);
 
                 // No GL-drawn OSD on Android — publish the line; the Activity polls it
                 // into a TextView.
@@ -882,7 +882,7 @@ impl GpuRenderer {
                         text,
                         (WIDTH as f32, HEIGHT as f32),
                         (430.0, 0.0),
-                        40.0,
+                        32.0,
                         Layout::default().h_align(HorizontalAlign::Right).v_align(VerticalAlign::Center),
                         1.0,
                     );
@@ -1035,14 +1035,17 @@ impl GpuRenderer {
                 self.stream.ready_condvar.notify_one();
             }
 
-            let render_time_diff = Instant::now().duration_since(render_time_start);
-
-            self.render_time_sum += render_time_diff.as_micros() as u32;
-            self.render_time_measure_count += 1;
-            if unlikely(self.render_time_measure_count == 30) {
-                self.render_time_measure_count = 0;
-                self.average_render_time = self.render_time_sum / 30;
-                self.render_time_sum = 0;
+            if !pause {
+                self.present_count += 1;
+                let now = Instant::now();
+                let elapsed = now.duration_since(self.present_start).as_millis() as u64;
+                if elapsed >= 1000 {
+                    let count = self.present_count as u64;
+                    self.display_fps = ((count * 1000 + elapsed / 2) / elapsed) as u32;
+                    self.frame_ms = ((elapsed + count / 2) / count) as u32;
+                    self.present_count = 0;
+                    self.present_start = now;
+                }
             }
         }
     }
@@ -1097,6 +1100,8 @@ impl GpuRenderer {
 
     pub fn unpause(&mut self, cpu_thread: &Thread) {
         self.pause = false;
+        self.present_start = Instant::now();
+        self.present_count = 0;
         cpu_thread.unpark();
 
         if self.is_quit() {
