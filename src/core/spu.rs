@@ -11,7 +11,6 @@ use std::cmp::min;
 use std::hint::{assert_unchecked, unreachable_unchecked};
 use std::intrinsics::unlikely;
 use std::marker::ConstParamTy;
-use std::ptr::NonNull;
 use std::sync::Arc;
 use std::{mem, slice};
 
@@ -43,7 +42,12 @@ macro_rules! spu_log {
     };
 }
 
-pub struct SoundSampler {
+#[inline(always)]
+fn sample_in_bounds(shm: usize, ptr: usize) -> bool {
+    ptr.wrapping_sub(shm) <= crate::core::memory::regions::TOTAL_MEM_SIZE as usize - 2
+}
+
+struct SoundSampler {
     producer: Producer,
     #[cfg(debug_assertions)]
     dump: Option<std::io::BufWriter<std::fs::File>>,
@@ -321,7 +325,9 @@ impl Savestate for SpuChannel {
         let addr = state.field(&mut self.sad);
         self.tmr.savestate(state);
         self.pnt.savestate(state);
-        self.len.savestate(state);
+        if state.field(&mut self.len) > 0x003fffff {
+            state.set_error();
+        }
         let mut current_offset = (self.sad_current - self.sad_ptr) as u32;
         let offset = state.field(&mut current_offset);
         if addr > 0x07fffffc || addr & 3 != 0 || offset as usize >= crate::core::memory::regions::TOTAL_MEM_SIZE as usize {
@@ -331,7 +337,10 @@ impl Savestate for SpuChannel {
             self.sad_ptr = 0;
             self.sad_current = current_offset as usize;
         }
-        self.tmr_current.savestate(state);
+        // A one-shot can stop part-way through the last 512-cycle tick.
+        if state.field(&mut self.tmr_current) > 0x101ff {
+            state.set_error();
+        }
         self.adpcm_value.savestate(state);
         self.adpcm_loop_value.savestate(state);
         if state.field(&mut self.adpcm_index) > 88 || state.field(&mut self.adpcm_loop_index) > 88 {
@@ -356,7 +365,10 @@ impl Savestate for SoundCapChannel {
             self.dad_ptr = 0;
             self.dad_current = current_offset as usize;
         }
-        self.tmr_current.savestate(state);
+        // A one-shot can stop part-way through the last 512-cycle tick.
+        if state.field(&mut self.tmr_current) > 0x101ff {
+            state.set_error();
+        }
     }
 }
 
@@ -374,11 +386,11 @@ pub struct Spu {
     #[savestate(skip)]
     active_channels: u16,
     #[savestate(skip)]
-    sound_sampler: NonNull<SoundSampler>,
+    sound_sampler: Box<SoundSampler>,
 }
 
 impl Spu {
-    pub fn new(sound_sampler: NonNull<SoundSampler>) -> Self {
+    pub fn new() -> Self {
         Spu {
             channels: [SpuChannel::default(); CHANNEL_COUNT],
             sound_cap_channels: [SoundCapChannel::default(); 2],
@@ -387,8 +399,12 @@ impl Spu {
             duty_cycles: [0; 6],
             noise_values: [0; 2],
             active_channels: 0,
-            sound_sampler,
+            sound_sampler: Box::new(SoundSampler::new()),
         }
+    }
+
+    pub fn start_audio(&mut self, stretching: bool) -> Arc<AudioQueue> {
+        self.sound_sampler.start(stretching)
     }
 
     pub fn init(&mut self) {
@@ -677,10 +693,18 @@ impl Emu {
         assert_unchecked(channel_num < CHANNEL_COUNT);
         let channel = &self.spu.channels[channel_num];
         let sad_current_ptr = channel.sad_current_ptr();
+        // Channels may change length, format or loop point mid-stream. Stop
+        // before any host access would leave the backing memory allocation.
+        let shm = self.mem.shm.as_ptr() as usize;
+        if FORMAT != SoundChannelFormat::PsgNoise && unlikely(!sample_in_bounds(shm, channel.sad_current)) {
+            self.spu.set_channel_active(channel_num, false);
+            self.spu.channels[channel_num].cnt.set_start_status(false);
+            return (0, 0);
+        }
 
         let mut data = match FORMAT {
             SoundChannelFormat::Pcm8 => ((sad_current_ptr as *const i8).read() as i32) << 8,
-            SoundChannelFormat::Pcm16 => (sad_current_ptr as *const i16).read() as i32,
+            SoundChannelFormat::Pcm16 => (sad_current_ptr as *const i16).read_unaligned() as i32,
             SoundChannelFormat::ImaAdpcm => channel.adpcm_value as i32,
             SoundChannelFormat::PsgNoise => self.spu_sample_psg_noise(channel_num),
         };
@@ -693,7 +717,15 @@ impl Emu {
             match FORMAT {
                 SoundChannelFormat::Pcm8 => self.spu.channels[channel_num].sad_current += 1,
                 SoundChannelFormat::Pcm16 => self.spu.channels[channel_num].sad_current += 2,
-                SoundChannelFormat::ImaAdpcm => Self::spu_next_sample_adpcm(&mut self.spu.channels[channel_num]),
+                SoundChannelFormat::ImaAdpcm => {
+                    let channel = &mut self.spu.channels[channel_num];
+                    if unlikely(!sample_in_bounds(shm, channel.sad_current)) {
+                        channel.cnt.set_start_status(false);
+                        channel.active = false;
+                        break;
+                    }
+                    Self::spu_next_sample_adpcm(channel);
+                }
                 SoundChannelFormat::PsgNoise => self.spu_next_sample_psg(channel_num),
             }
 
@@ -745,14 +777,14 @@ impl Emu {
     }
 
     #[inline(never)]
-    unsafe fn spu_push_empty_sample(&mut self) {
+    fn spu_push_empty_sample(&mut self) {
         for i in 0..CHANNEL_COUNT {
             self.spu.channels[i].cnt.set_start_status(false);
         }
         for i in 0..2 {
             self.spu.sound_cap_channels[i].cnt.set_start_status(false);
         }
-        self.spu.sound_sampler.as_mut().producer.push(0, self.settings.framelimit(), self.settings.audio_stretching());
+        self.spu.sound_sampler.producer.push(0, self.settings.framelimit(), false);
         self.cm.schedule_from_due(512 * 2, EventType::SpuSample);
     }
 
@@ -808,7 +840,7 @@ impl Emu {
                     tmr_current = tmr as u32 + (tmr_current - 0x10000);
 
                     let ptr = channel.dad_current;
-                    if ptr == 0 {
+                    if unlikely(!sample_in_bounds(self.mem.shm.as_ptr() as usize, ptr)) {
                         channel.cnt.set_start_status(false);
                         break;
                     }
@@ -816,7 +848,7 @@ impl Emu {
                         (ptr as *mut u8).write((sample >> 8) as u8);
                         channel.dad_current += 1;
                     } else {
-                        (ptr as *mut u16).write(sample as u16);
+                        (ptr as *mut u16).write_unaligned(sample as u16);
                         channel.dad_current += 2;
                     }
 
@@ -868,11 +900,50 @@ impl Emu {
             {
                 let mix_l = mixers[0].clamp(-0x8000, 0x7FFF) as u16 as u32;
                 let mix_r = mixers[1].clamp(-0x8000, 0x7FFF) as u16 as u32;
-                self.spu.sound_sampler.as_mut().dump_frame(final_word, (mix_r << 16) | mix_l);
+                self.spu.sound_sampler.dump_frame(final_word, (mix_r << 16) | mix_l);
             }
 
-            self.spu.sound_sampler.as_mut().producer.push(final_word, self.settings.framelimit(), self.settings.audio_stretching());
+            self.spu.sound_sampler.producer.push(final_word, self.settings.framelimit(), self.settings.audio_stretching());
             self.cm.schedule_from_due(512 * 2, EventType::SpuSample);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_width_is_checked_at_both_ends() {
+        let start = 0x1000000;
+        let end = start + crate::core::memory::regions::TOTAL_MEM_SIZE as usize;
+        assert!(!sample_in_bounds(start, 0));
+        assert!(sample_in_bounds(start, start));
+        assert!(sample_in_bounds(start, end - 2));
+        assert!(!sample_in_bounds(start, end - 1));
+    }
+
+    #[test]
+    fn stretched_stereo_remains_audible_under_load() {
+        for rate in [100, 75, 50] {
+            let mut producer = Producer::new(SAMPLE_BUFFER_SIZE);
+            let mut output = AudioOutput::new(producer.start(true));
+            let mut input = [0; SAMPLE_BUFFER_SIZE];
+            let mut audio = [0; PRESENTER_AUDIO_OUT_BUF_SIZE];
+            let mut phase = 0;
+            let mut silent = 0;
+            for step in 0..180 {
+                for _ in 0..SAMPLE_BUFFER_SIZE * rate / 100 {
+                    phase = (phase + 1) % 74;
+                    producer.push(if phase < 37 { 0x08000800 } else { 0xf800f800 }, 1, true);
+                }
+                output.consume(&mut input, &mut audio);
+                if step >= 30 && audio.iter().all(|&s| s == 0) {
+                    silent += 1;
+                }
+                assert!(audio.iter().all(|s| *s as u16 == (*s >> 16) as u16));
+            }
+            assert_eq!(silent, 0, "silent output blocks at {rate}%");
         }
     }
 }

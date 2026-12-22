@@ -11,7 +11,7 @@ use crate::core::memory::dma::Dma;
 use crate::core::memory::mem::Memory;
 use crate::core::rtc::Rtc;
 use crate::core::spi::{MicSampler, Spi};
-use crate::core::spu::{SoundSampler, Spu};
+use crate::core::spu::Spu;
 use crate::core::thread_regs::ThreadRegs;
 use crate::core::timers::Timers;
 use crate::core::wifi::Wifi;
@@ -20,7 +20,6 @@ use crate::jit::jit_memory::JitMemory;
 use crate::savestate::{Savestate, SavestateContext};
 use crate::settings::{Settings, DEFAULT_SETTINGS};
 use bilge::prelude::*;
-use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU16, AtomicU32};
 use std::sync::{Arc, Mutex};
 
@@ -83,7 +82,7 @@ pub struct Emu {
 }
 
 impl Emu {
-    pub fn new(fps: Arc<AtomicU16>, key_map: Arc<AtomicU32>, touch_points: Arc<AtomicU16>, mic_sampler: Arc<Mutex<MicSampler>>, sound_sampler: NonNull<SoundSampler>, jit: JitMemory) -> Self {
+    pub fn new(fps: Arc<AtomicU16>, key_map: Arc<AtomicU32>, touch_points: Arc<AtomicU16>, mic_sampler: Arc<Mutex<MicSampler>>, jit: JitMemory) -> Self {
         Emu {
             ipc: Ipc::new(),
             cartridge: Cartridge::new(),
@@ -97,7 +96,7 @@ impl Emu {
             div_sqrt: DivSqrt::new(),
             spi: Spi::new(touch_points, mic_sampler),
             rtc: Rtc::new(),
-            spu: Spu::new(sound_sampler),
+            spu: Spu::new(),
             dma: [Dma::new(), Dma::new()],
             timers: [Timers::new(), Timers::new()],
             wifi: Wifi::new(),

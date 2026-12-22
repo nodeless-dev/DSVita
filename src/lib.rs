@@ -23,7 +23,7 @@ use crate::core::graphics::gpu_renderer::GpuRenderer;
 use crate::core::graphics::gpu_shaders::GpuShadersPrograms;
 use crate::core::memory::regions;
 use crate::core::spi::MicSampler;
-use crate::core::spu::{AudioOutput, SoundSampler, SAMPLE_BUFFER_SIZE};
+use crate::core::spu::{AudioOutput, SAMPLE_BUFFER_SIZE};
 use crate::core::thread_regs::ThreadRegs;
 use crate::core::{spi, CpuType};
 use crate::jit::jit_asm::{JitAsm, MAX_STACK_DEPTH_SIZE};
@@ -402,7 +402,6 @@ pub fn actual_main() {
     let key_map = Arc::new(AtomicU32::new(0xFFFFFFFF));
     let touch_points = Arc::new(AtomicU16::new(0));
     let mic_sampler = Arc::new(Mutex::new(MicSampler::new()));
-    let mut sound_sampler = SoundSampler::new();
     let mut gpu_renderer = None;
 
     let fps_clone = fps.clone();
@@ -427,14 +426,7 @@ pub fn actual_main() {
     // Initializing jit mem inside of emu, breaks kubridge for some reason
     // Might be caused by initialize shared mem? Initialize here and pass it to emu
     let jit_mem = JitMemory::new();
-    let mut emu_unsafe = UnsafeCell::new(Emu::new(
-        fps_clone,
-        key_map_clone,
-        touch_points_clone,
-        mic_sampler_clone,
-        NonNull::from(&mut sound_sampler),
-        jit_mem,
-    ));
+    let mut emu_unsafe = UnsafeCell::new(Emu::new(fps_clone, key_map_clone, touch_points_clone, mic_sampler_clone, jit_mem));
     let emu_ptr = emu_unsafe.get() as usize;
 
     let mut jit_asm_arm9 = Mmap::rw("arm9_jit_asm", ARM9.jit_asm_addr(), utils::align_up(size_of::<JitAsm>(), PAGE_SIZE)).unwrap();
@@ -529,7 +521,8 @@ pub fn actual_main() {
         emu_unsafe.get_mut().cartridge.set_cartridge_io(cartridge_io);
         emu_unsafe.get_mut().settings = settings;
 
-        let audio_queue = sound_sampler.start(emu_unsafe.get_mut().settings.audio_stretching());
+        let emu = emu_unsafe.get_mut();
+        let audio_queue = emu.spu.start_audio(emu.settings.audio() && emu.settings.audio_stretching());
 
         let savestate = presenter.get_savestate_path().and_then(|path| match savestate::read_file(&path) {
             Ok(data) => Some(data),

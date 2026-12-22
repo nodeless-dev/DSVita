@@ -48,11 +48,15 @@ impl PresenterAudioOut {
     pub fn play(&self, buffer: &[u32; PRESENTER_AUDIO_OUT_BUF_SIZE]) {
         let raw = unsafe { slice::from_raw_parts(buffer.as_ptr() as *const i16, PRESENTER_AUDIO_OUT_BUF_SIZE * 2) };
         if let Some(audio_queue) = self.audio_queue.as_ref() {
-            audio_queue.queue_audio(raw).unwrap();
-            while audio_queue.size() != 0 {
-                thread::yield_now();
+            if audio_queue.queue_audio(raw).is_ok() {
+                while audio_queue.size() != 0 {
+                    thread::sleep(std::time::Duration::from_millis(1));
+                }
+                return;
             }
         }
+        // Keep the limiter working on headless systems without an audio device.
+        thread::sleep(std::time::Duration::from_micros((1_000_000 * PRESENTER_AUDIO_OUT_BUF_SIZE / PRESENTER_AUDIO_OUT_SAMPLE_RATE) as u64));
     }
 }
 
@@ -94,11 +98,11 @@ impl Presenter {
     pub fn new() -> Option<Self> {
         let mut arg_matches = command!()
             .arg(
-                arg!(-f <framelimit> "0: No 1: 100%, 2: 200%, 3: 300%")
+                arg!(-f <framelimit> "0: off, 1..9: 100%, 125%, 150%, 175%, 200%, 250%, 300%, 400%, 500%")
                     .num_args(1)
                     .required(false)
                     .default_value("0")
-                    .value_parser(value_parser!(u8)),
+                    .value_parser(value_parser!(u8).range(0..=9)),
             )
             .arg(arg!(audio: -a "Enable audio").required(false).action(ArgAction::SetTrue))
             .arg(
@@ -106,7 +110,7 @@ impl Presenter {
                     .num_args(1)
                     .required(false)
                     .default_value("0")
-                    .value_parser(value_parser!(u8)),
+                    .value_parser(value_parser!(u8).range(0..=2)),
             )
             .arg(arg!(ui: --ui "Use UI").required(false).action(ArgAction::SetTrue))
             .arg(arg!(-s <savestate> "Continue from a savestate file").num_args(1).required(false).value_parser(value_parser!(String)));
