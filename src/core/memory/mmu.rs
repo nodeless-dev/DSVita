@@ -99,14 +99,9 @@ impl Emu {
             let mmu_read = unsafe { self.mem.mmu_arm9.mmu_read.get_unchecked_mut(shifted_addr) };
             let mmu_write = unsafe { self.mem.mmu_arm9.mmu_write.get_unchecked_mut(shifted_addr) };
 
-            let shm_offset = wram.get_shm_offset::<{ ARM9 }>(addr);
-            if shm_offset != usize::MAX {
-                *mmu_read = shm_offset;
-                *mmu_write = shm_offset;
-            } else {
-                *mmu_read = 0;
-                *mmu_write = 0;
-            }
+            let offset = wram.get_shm_offset::<{ ARM9 }>(addr).unwrap_or(0);
+            *mmu_read = offset;
+            *mmu_write = offset;
         }
     }
 
@@ -141,8 +136,7 @@ impl Emu {
                     }
                 }
                 SHARED_WRAM_OFFSET => {
-                    let shm_offset = self.mem.wram.get_shm_offset::<{ ARM9 }>(addr);
-                    if shm_offset != usize::MAX {
+                    if let Some(shm_offset) = self.mem.wram.get_shm_offset::<{ ARM9 }>(addr) {
                         *mmu_read = shm_offset;
                         *mmu_write = shm_offset;
                     }
@@ -185,8 +179,7 @@ impl Emu {
                         .unwrap();
                 }
                 SHARED_WRAM_OFFSET => {
-                    let shm_offset = self.mem.wram.get_shm_offset::<{ ARM9 }>(addr);
-                    if shm_offset != usize::MAX {
+                    if let Some(shm_offset) = self.mem.wram.get_shm_offset::<{ ARM9 }>(addr) {
                         self.mem
                             .mmu_arm9
                             .vmem_tcm
@@ -326,14 +319,14 @@ impl Emu {
             let mmu_read = unsafe { self.mem.mmu_arm7.mmu_read.get_unchecked_mut(shifted_addr) };
             let mmu_write = unsafe { self.mem.mmu_arm7.mmu_write.get_unchecked_mut(shifted_addr) };
 
-            let shm_offset = self.mem.wram.get_shm_offset::<{ ARM7 }>(addr);
+            let shm_offset = self.mem.wram.get_shm_offset::<{ ARM7 }>(addr).unwrap();
             *mmu_read = shm_offset;
             *mmu_write = shm_offset;
         }
 
         for addr in (SHARED_WRAM_OFFSET..IO_PORTS_OFFSET).step_by(FAST_MEM_PAGE_SIZE) {
             self.mem.mmu_arm7.vmem.destroy_map(addr as usize, FAST_MEM_PAGE_SIZE);
-            let shm_offset = self.mem.wram.get_shm_offset::<{ ARM7 }>(addr);
+            let shm_offset = self.mem.wram.get_shm_offset::<{ ARM7 }>(addr).unwrap();
             self.mem
                 .mmu_arm7
                 .vmem
