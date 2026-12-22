@@ -160,7 +160,10 @@ impl PresenterAudioOut {
     }
 
     pub fn play(&self, buffer: &[u32; PRESENTER_AUDIO_OUT_BUF_SIZE]) {
-        unsafe { sceAudioOutOutput(self.audio_port, buffer.as_ptr() as _) };
+        if self.audio_port < 0 || unsafe { sceAudioOutOutput(self.audio_port, buffer.as_ptr() as _) } < 0 {
+            // The blocking audio port also clocks the frame limiter.
+            std::thread::sleep(std::time::Duration::from_micros((1_000_000 * PRESENTER_AUDIO_OUT_BUF_SIZE / PRESENTER_AUDIO_OUT_SAMPLE_RATE) as u64));
+        }
     }
 }
 

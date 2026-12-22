@@ -23,7 +23,7 @@ use crate::core::graphics::gpu_renderer::GpuRenderer;
 use crate::core::graphics::gpu_shaders::GpuShadersPrograms;
 use crate::core::memory::regions;
 use crate::core::spi::MicSampler;
-use crate::core::spu::{SoundSampler, SAMPLE_BUFFER_SIZE};
+use crate::core::spu::{AudioOutput, SoundSampler, SAMPLE_BUFFER_SIZE};
 use crate::core::thread_regs::ThreadRegs;
 use crate::core::{spi, CpuType};
 use crate::jit::jit_asm::{JitAsm, MAX_STACK_DEPTH_SIZE};
@@ -45,11 +45,11 @@ use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::Thread;
 use std::time::Duration;
 use std::{mem, slice, thread};
 use CpuType::{ARM7, ARM9};
 
+mod audio_queue;
 mod bitset;
 mod cartridge_io;
 mod cartridge_metadata;
@@ -392,14 +392,13 @@ pub fn actual_main() {
     let key_map = Arc::new(AtomicU32::new(0xFFFFFFFF));
     let touch_points = Arc::new(AtomicU16::new(0));
     let mic_sampler = Arc::new(Mutex::new(MicSampler::new()));
-    let mut sound_sampler = UnsafeCell::new(SoundSampler::new());
+    let mut sound_sampler = SoundSampler::new();
     let mut gpu_renderer = None;
 
     let fps_clone = fps.clone();
     let key_map_clone = key_map.clone();
     let touch_points_clone = touch_points.clone();
     let mic_sampler_clone = mic_sampler.clone();
-    let sound_sampler_ptr = sound_sampler.get() as usize;
 
     // On aarch64 guest_regs_addr() is 0 until set_guest_regs_addr records where the
     // kernel put the mapping; 0 makes Mmap::rw let the kernel choose. 32-bit hosts and
@@ -423,7 +422,7 @@ pub fn actual_main() {
         key_map_clone,
         touch_points_clone,
         mic_sampler_clone,
-        NonNull::from(sound_sampler.get_mut()),
+        NonNull::from(&mut sound_sampler),
         jit_mem,
     ));
     let emu_ptr = emu_unsafe.get() as usize;
@@ -519,7 +518,7 @@ pub fn actual_main() {
         emu_unsafe.get_mut().cartridge.set_cartridge_io(cartridge_io);
         emu_unsafe.get_mut().settings = settings;
 
-        sound_sampler.get_mut().init();
+        let audio_queue = sound_sampler.start(emu_unsafe.get_mut().settings.audio_stretching());
 
         let savestate = presenter.get_savestate_path().and_then(|path| match std::fs::read(&path) {
             Ok(data) => Some(data),
@@ -542,7 +541,6 @@ pub fn actual_main() {
             })
             .unwrap();
 
-        let cpu_thread_ptr = cpu_thread.thread() as *const _ as usize;
         cpu_active.store(true, Ordering::SeqCst);
 
         let cpu_active_clone = cpu_active.clone();
@@ -597,12 +595,10 @@ pub fn actual_main() {
                 );
                 let mut guest_buffer = HeapArrayU32::<{ SAMPLE_BUFFER_SIZE }>::default();
                 let mut audio_buffer = HeapArrayU32::<{ PRESENTER_AUDIO_OUT_BUF_SIZE }>::default();
-                let emu = unsafe { (emu_ptr as *mut Emu).as_mut_unchecked() };
-                let sound_sampler = unsafe { (sound_sampler_ptr as *mut SoundSampler).as_mut_unchecked() };
-                let cpu_thread = unsafe { (cpu_thread_ptr as *const Thread).as_ref_unchecked() };
+                let mut output = AudioOutput::new(audio_queue);
                 let cpu_active = cpu_active_clone;
                 while cpu_active.load(Ordering::Relaxed) {
-                    sound_sampler.consume(cpu_thread, &mut guest_buffer, &mut audio_buffer, emu.settings.audio_stretching());
+                    output.consume(&mut guest_buffer, &mut audio_buffer);
                     presenter_audio_out.play(&audio_buffer);
                 }
             })

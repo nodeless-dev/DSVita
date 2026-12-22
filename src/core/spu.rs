@@ -1,3 +1,4 @@
+use crate::audio_queue::{render_audio, AudioQueue, Producer};
 use crate::core::cycle_manager::EventType;
 use crate::core::emu::Emu;
 use crate::core::CpuType::ARM7;
@@ -5,18 +6,14 @@ use crate::logging::debug_println;
 use crate::presenter::{PRESENTER_AUDIO_OUT_BUF_SIZE, PRESENTER_AUDIO_OUT_SAMPLE_RATE};
 use crate::savestate::Savestate;
 use crate::soundtouch::SoundTouch;
-use crate::utils::{array_init, HeapArrayU32};
 use bilge::prelude::*;
 use std::cmp::min;
 use std::hint::{assert_unchecked, unreachable_unchecked};
 use std::intrinsics::unlikely;
 use std::marker::ConstParamTy;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
-use std::thread::Thread;
-use std::time::Duration;
-use std::{mem, slice, thread};
+use std::sync::Arc;
+use std::{mem, slice};
 
 pub const CHANNEL_COUNT: usize = 16;
 const SAMPLE_RATE: usize = 32768;
@@ -47,58 +44,22 @@ macro_rules! spu_log {
 }
 
 pub struct SoundSampler {
-    queues: [(HeapArrayU32<SAMPLE_BUFFER_SIZE>, u16); 2],
-    busy_queue: usize,
-    ready_queue: usize,
-    waiting: bool,
-    busy: AtomicBool,
-    sound_touch: SoundTouch,
-    last_sample: u32,
-    stretch_ratio: f32,
-    average_size: f32,
-    size_count: f32,
-    cond_mutex: Mutex<bool>,
-    condvar: Condvar,
+    producer: Producer,
     #[cfg(debug_assertions)]
     dump: Option<std::io::BufWriter<std::fs::File>>,
 }
 
 impl SoundSampler {
-    pub fn new() -> SoundSampler {
-        let mut sound_touch = SoundTouch::new();
-        sound_touch.set_channels(2);
-        sound_touch.set_sample_rate(SAMPLE_RATE);
-        sound_touch.set_pitch(1.0);
-        sound_touch.set_tempo(1.0);
-        SoundSampler {
-            queues: array_init!({(HeapArrayU32::default(), 0)}; 2),
-            busy_queue: 0,
-            ready_queue: 0,
-            waiting: false,
-            busy: AtomicBool::new(false),
-            sound_touch,
-            last_sample: 0,
-            stretch_ratio: 1.0,
-            average_size: 0.0,
-            size_count: 0.0,
-            cond_mutex: Mutex::new(false),
-            condvar: Condvar::new(),
+    pub fn new() -> Self {
+        Self {
+            producer: Producer::new(SAMPLE_BUFFER_SIZE),
             #[cfg(debug_assertions)]
             dump: audio_dump_file(),
         }
     }
 
-    pub fn init(&mut self) {
-        self.busy_queue = 0;
-        self.ready_queue = 0;
-        self.waiting = false;
-        self.busy.store(false, Ordering::SeqCst);
-        self.sound_touch.clear();
-        self.last_sample = 0;
-        self.stretch_ratio = 1.0;
-        self.average_size = 0.0;
-        self.size_count = 0.0;
-        *self.cond_mutex.lock().unwrap() = false;
+    pub fn start(&mut self, stretching: bool) -> Arc<AudioQueue> {
+        self.producer.start(stretching)
     }
 
     // Debug dump frame: final output sample + pre-capture mixer L/R (each clamped to i16).
@@ -111,96 +72,51 @@ impl SoundSampler {
             dump.write_all(&mix_word.to_le_bytes()).unwrap();
         }
     }
+}
 
-    #[inline(always)]
-    fn push(&mut self, sample: u32, framelimit: u8, audio_stretching: bool) {
-        while self.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::Acquire).is_err() {}
+// Owned exclusively by the audio thread, including all SoundTouch state.
+pub struct AudioOutput {
+    queue: Arc<AudioQueue>,
+    sound_touch: SoundTouch,
+    last_sample: u32,
+    stretching: bool,
+    stretch_ratio: f32,
+    input_ratio: f32,
+}
 
-        unsafe { assert_unchecked(self.busy_queue <= 1) };
-        let (queue, size) = &mut self.queues[self.busy_queue];
-        if *size < SAMPLE_BUFFER_SIZE as u16 {
-            queue[*size as usize] = sample;
+impl AudioOutput {
+    pub fn new(queue: Arc<AudioQueue>) -> Self {
+        let mut sound_touch = SoundTouch::new();
+        sound_touch.set_channels(2);
+        sound_touch.set_sample_rate(SAMPLE_RATE);
+        sound_touch.set_pitch(1.0);
+        sound_touch.set_tempo(1.0);
+        Self {
+            queue,
+            sound_touch,
+            last_sample: 0,
+            stretching: false,
+            stretch_ratio: 1.0,
+            input_ratio: 1.0,
         }
-        *size += 1;
-
-        const SAMPLE_LIMITS: [u16; 10] = [
-            SAMPLE_BUFFER_SIZE as u16,
-            SAMPLE_BUFFER_SIZE as u16,
-            (SAMPLE_BUFFER_SIZE * 125 / 100) as u16,
-            (SAMPLE_BUFFER_SIZE * 150 / 100) as u16,
-            (SAMPLE_BUFFER_SIZE * 175 / 100) as u16,
-            (SAMPLE_BUFFER_SIZE * 200 / 100) as u16,
-            (SAMPLE_BUFFER_SIZE * 250 / 100) as u16,
-            (SAMPLE_BUFFER_SIZE * 3) as u16,
-            (SAMPLE_BUFFER_SIZE * 4) as u16,
-            (SAMPLE_BUFFER_SIZE * 5) as u16,
-        ];
-
-        let sample_limit = unsafe { *SAMPLE_LIMITS.get_unchecked(framelimit as usize) };
-
-        if unlikely(*size >= sample_limit) {
-            let (_, other_size) = unsafe { self.queues.get_unchecked_mut(self.busy_queue ^ 1) };
-
-            if !audio_stretching {
-                let mut can_sample = self.cond_mutex.lock().unwrap();
-                *can_sample = true;
-                self.condvar.notify_one();
-            }
-
-            if framelimit != 0 && *other_size >= sample_limit {
-                self.waiting = true;
-                self.busy.store(false, Ordering::SeqCst);
-                thread::park();
-                return;
-            } else {
-                *other_size = 0;
-                self.ready_queue = self.busy_queue;
-                self.busy_queue ^= 1;
-            }
-        }
-
-        self.busy.store(false, Ordering::SeqCst);
     }
 
-    pub fn consume(&mut self, cpu_thread: &Thread, buf: &mut [u32; SAMPLE_BUFFER_SIZE], ret: &mut [u32; PRESENTER_AUDIO_OUT_BUF_SIZE], audio_stretching: bool) {
-        if !audio_stretching {
-            let can_sample = self.cond_mutex.lock().unwrap();
-            let (mut can_sample, timeout_result) = self.condvar.wait_timeout_while(can_sample, Duration::from_millis(500), |can_sample| !*can_sample).unwrap();
-            if timeout_result.timed_out() {
-                ret.fill(0);
-                return;
-            }
-            *can_sample = false;
+    pub fn consume(&mut self, buf: &mut [u32; SAMPLE_BUFFER_SIZE], ret: &mut [u32; PRESENTER_AUDIO_OUT_BUF_SIZE]) {
+        let (mut size, stretching) = self.queue.read(buf);
+        if self.stretching != stretching {
+            self.sound_touch.clear();
+            self.input_ratio = 1.0;
+            self.stretch_ratio = 1.0;
+            self.stretching = stretching;
         }
 
-        while self.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::Acquire).is_err() {}
-
-        let ready_queue = self.ready_queue;
-        let (queue, queue_size) = &mut self.queues[ready_queue];
-        let mut size = *queue_size as usize;
-        size = min(size, SAMPLE_BUFFER_SIZE);
-        *queue_size = 0;
-        buf[..size].copy_from_slice(&queue[..size]);
-        self.ready_queue = self.busy_queue;
-
-        if self.waiting {
-            self.waiting = false;
-            self.busy_queue = ready_queue;
-            cpu_thread.unpark();
-        }
-
-        self.busy.store(false, Ordering::SeqCst);
-
-        if audio_stretching {
-            // Taken from https://github.com/dolphin-emu/dolphin/blob/b5be399fd4175eb6c4ba83201bd4866b357b3200/Source/Core/AudioCommon/AudioStretcher.cpp#L28-L65
-            // Take an average ratio so tempo doesn't change abruptly
-            self.average_size += size as f32;
-            self.size_count += 1.0;
-            let ratio = self.average_size as f32 / self.size_count as f32 / SAMPLE_BUFFER_SIZE as f32;
-            if self.size_count >= 15.0 {
-                self.size_count = 0.0;
-                self.average_size = 0.0;
+        if stretching {
+            // Smooth over several callbacks without a periodic reset. An empty
+            // queue during a pause should not collapse the tempo on resume.
+            if size > 0 {
+                self.input_ratio += (size as f32 / SAMPLE_BUFFER_SIZE as f32 - self.input_ratio) * 0.125;
             }
+            let ratio = self.input_ratio;
             // 80ms latency
             let max_backlog = SAMPLE_RATE as f32 * 80.0 / 1000.0;
             let backlog_fullness = self.sound_touch.num_of_samples() as f32 / max_backlog;
@@ -229,18 +145,9 @@ impl SoundSampler {
             let sound_touch_buf = unsafe { slice::from_raw_parts(buf.as_ptr() as *const i16, size << 1) };
             self.sound_touch.put_samples(sound_touch_buf, size);
             let sound_touch_buf = unsafe { slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut i16, SAMPLE_BUFFER_SIZE << 1) };
-            let num_samples = self.sound_touch.receive_samples(sound_touch_buf, SAMPLE_BUFFER_SIZE);
-            if num_samples == 0 {
-                buf.fill(self.last_sample);
-            } else if num_samples < SAMPLE_BUFFER_SIZE {
-                self.last_sample = buf[num_samples - 1];
-                buf[num_samples..].fill(self.last_sample);
-            }
+            size = self.sound_touch.receive_samples(sound_touch_buf, SAMPLE_BUFFER_SIZE);
         }
-
-        for i in 0..PRESENTER_AUDIO_OUT_BUF_SIZE {
-            ret[i] = unsafe { *buf.get_unchecked(i * SAMPLE_BUFFER_SIZE / PRESENTER_AUDIO_OUT_BUF_SIZE) };
-        }
+        render_audio(buf, size, &mut self.last_sample, ret);
     }
 }
 
@@ -838,7 +745,7 @@ impl Emu {
         for i in 0..2 {
             self.spu.sound_cap_channels[i].cnt.set_start_status(false);
         }
-        self.spu.sound_sampler.as_mut().push(0, self.settings.framelimit(), self.settings.audio_stretching());
+        self.spu.sound_sampler.as_mut().producer.push(0, self.settings.framelimit(), self.settings.audio_stretching());
         self.cm.schedule_from_due(512 * 2, EventType::SpuSample);
     }
 
@@ -894,6 +801,10 @@ impl Emu {
                     tmr_current = tmr as u32 + (tmr_current - 0x10000);
 
                     let ptr = channel.dad_current;
+                    if ptr == 0 {
+                        channel.cnt.set_start_status(false);
+                        break;
+                    }
                     if channel.cnt.pcm8() {
                         (ptr as *mut u8).write((sample >> 8) as u8);
                         channel.dad_current += 1;
@@ -905,6 +816,7 @@ impl Emu {
                     if channel.dad_current >= (channel.dad_ptr + ((channel.len as usize) << 2)) {
                         if channel.cnt.one_shot() {
                             channel.cnt.set_start_status(false);
+                            break; // No more writes after a one-shot capture, even at high timer rates.
                         } else {
                             channel.dad_current = channel.dad_ptr;
                         }
@@ -952,7 +864,7 @@ impl Emu {
                 self.spu.sound_sampler.as_mut().dump_frame(final_word, (mix_r << 16) | mix_l);
             }
 
-            self.spu.sound_sampler.as_mut().push(final_word, self.settings.framelimit(), self.settings.audio_stretching());
+            self.spu.sound_sampler.as_mut().producer.push(final_word, self.settings.framelimit(), self.settings.audio_stretching());
             self.cm.schedule_from_due(512 * 2, EventType::SpuSample);
         }
     }
