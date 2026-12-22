@@ -5,64 +5,77 @@ on:
     branches: [ "*" ]
   pull_request:
     branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  LIBCLANG_PATH: /usr/lib/llvm-18/lib
 
 jobs:
-  build:
-    strategy:
-      matrix:
-        include:
-          - flavor: release-debug
-          - flavor: release
-            env: RUSTFLAGS="-Zlocation-detail=none -Zfmt-debug=none -Clto=fat -Zub-checks=no -Zsaturating-float-casts=no -Ztrap-unreachable=no -Zmir-opt-level=4"
-
-    runs-on: ubuntu-latest
-
-    name: Build ${{ matrix.flavor }}
-
+  armv7:
+    name: ARM32 tests and diagnostic
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      DSVITA_SYSROOT: /tmp/dsvita-armhf
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-
-      - name: Install clang 21
-        run: curl https://apt.llvm.org/llvm.sh | sudo bash -s -- 21
-
-      - name: Checkout vitasdk
-        uses: actions/checkout@v4
-        with:
-          repository: vitasdk/vdpm
-          path: vdpm
-
-      - name: Install vitasdk
+          persist-credentials: false
+      - run: tools/ci/install-llvm.sh
+      - run: |
+          sudo apt-get install -y qemu-user xauth xvfb
+          tools/ci/armhf-root.sh
+      - name: Run unit tests, interpreter and JIT
         run: |
-          cd vdpm
-          ./bootstrap-vitasdk.sh
-          ./install-all.sh
-        env:
-          VITASDK: /usr/local/vitasdk
+          source tools/ci/armhf-env.sh
+          cargo test --locked --target thumbv7neon-unknown-linux-gnueabihf --lib -- --test-threads=1
+          cargo build --locked --target thumbv7neon-unknown-linux-gnueabihf --profile release-debug
+          xvfb-run -a python3 tools/diagnostic/smoke.py
+          xvfb-run -a python3 tools/diagnostic/trace.py
 
-      - name: Install cargo-vita
-        run: cargo +nightly install cargo-vita
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - flavor: release-debug
+          - flavor: release
+            flags: "-Zlocation-detail=none -Zfmt-debug=none -Clto=fat -Zub-checks=no -Zsaturating-float-casts=no -Ztrap-unreachable=no -Zmir-opt-level=4"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    name: Build ${{ matrix.flavor }}
+    env:
+      VITASDK: /tmp/dsvita-vitasdk
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - run: tools/ci/install-llvm.sh
+      - name: Install checked VitaSDK and packages
+        run: |
+          tools/ci/install-vitasdk.sh
+          echo "$VITASDK/bin" >> "$GITHUB_PATH"
+      - run: cargo install --locked --version 0.2.2 cargo-vita
+      - name: Build and verify archive
         env:
-          VITASDK: /usr/local/vitasdk
-
-      - name: Build
-        run: ${{ matrix.env }} cargo vita build vpk --profile ${{ matrix.flavor }}
-        env:
-          VITASDK: /usr/local/vitasdk
-          CARGO_INCREMENTAL: 0
-
-      - name: Upload vpk
-        uses: actions/upload-artifact@v4
+          RUSTFLAGS: ${{ matrix.flags }}
+        run: |
+          cargo vita build vpk -- --profile ${{ matrix.flavor }} --locked
+          unzip -tq target/armv7-sony-vita-newlibeabihf/${{ matrix.flavor }}/dsvita.vpk
+      - uses: actions/upload-artifact@v4
         with:
           name: dsvita-${{ matrix.flavor }}-vpk
           path: target/armv7-sony-vita-newlibeabihf/${{ matrix.flavor }}/dsvita.vpk
-
-      - name: Upload elf
-        uses: actions/upload-artifact@v4
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
         with:
           name: dsvita-${{ matrix.flavor }}-elf
           path: target/armv7-sony-vita-newlibeabihf/${{ matrix.flavor }}/dsvita.elf
+          if-no-files-found: error
